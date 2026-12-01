@@ -35,7 +35,7 @@ let package = Package(
         // by default since GRDB 6.7.0), which is why this phase can use real FTS5 rather than the
         // FTS4 Room ships on Android — a deliberate, documented per-platform difference (the plan's
         // own note), not a defect. Exact pin, never a range, matching the WebRTC precedent above.
-        .package(url: "https://github.com/groue/GRDB.swift.git", exact: "7.11.1"),
+        .package(url: "https://github.com/groue/GRDB.swift.git", exact: "7.12.0"),
     ],
     targets: [
         // Apple-framework integrations (ARCHITECTURE §9.2). Unlike RideLinkCore this may import
