@@ -24,6 +24,64 @@ further down (end the session first, then forget on both phones), plus one check
 has stopped reading — remains proven at the control plane by `NonCooperativeRevocationTest` /
 `NonCooperativeRevocationTests` (real TLS), and its End Session half is Phase 4A's manual step 2, which stands.
 
+## Phase 5B.3 session lifecycle and PTT stability — STATUS problems 167 and 168 (3 December 2026)
+
+### Problem 167 — nothing is created in a listening lifetime after End Session (ADR-031 Amendment A1)
+
+Deterministic barrier regressions: `PromotionShutdownRaceTest` (Android, 10) and `PromotionShutdownRaceTests`
+(iOS, 10). Each holds a real promotion — real TLS 1.3, real handshake, loopback — at a named
+`LifecycleProbe` point (a thread hold for a synchronous point; a parked continuation where the production code
+suspends anyway) and runs End Session against it: `beginShutdown()` / `retireAuthority()`, then, where named,
+a transport failure or a revocation. Every case then asserts that nothing survives: no keepalive or clock loop,
+no held `PING` or waiter, no live generation, no pairing prompt (Android also: no active socket), nothing announced after
+retirement except one `LinkLost(USER_ENDED)`, `shutdown()` within 3 s. The prompt is asserted as a boolean and
+is never printed. The last column is what the same tests reported against the unmodified 5B.2 sources.
+
+| Held at | Then | Detected the defect (pre-fix) |
+|---|---|---|
+| slot decided, trusted peer | End; then a legitimate session in a fresh lifetime gets generation 1 | Android: `PeerTrusted` after End. iOS: `peerTrusted` after retirement, a keepalive started, and the next lifetime's session given generation 2 |
+| slot decided, pairing | End | Android: `PairingFailed(internal)` after End. iOS: `pairingRequired` after retirement, the prompt left on screen, a keepalive started |
+| inside registration, trusted / pairing (iOS: trusted) | End (blocks on the fence until registration completes) | Android: a keepalive started after End, in both. iOS: `peerTrusted` after retirement |
+| activation installed, peer not reading | End; order must be `PeerTrusted`, `Connected`, `LinkLost(USER_ENDED)` | Android: `Connected` after `LinkLost(USER_ENDED)`. iOS: `connected` after retirement |
+| iOS only: pairing begun (the suspension after `beginPairing`) | End | a keepalive started after End |
+| slot decided | End + a transport failure | both: `PeerTrusted` after End |
+| slot decided | End + revocation (`forget` → `FORGOTTEN`, then `revokePeer`) | both: the revoked peer announced `PeerTrusted` after End |
+| promotion entered in lifetime L1 | End L1, `startListening` L2, resume; then a legitimate L2 session gets generation 1 | both: L1's promotion announced `PeerTrusted` and `Connected` in L2. iOS: L2's own session then never authenticated |
+| reconnect admitted | retirement | Android: 2 dials after End. iOS: 1 rung |
+| iOS only: ladder hand-over (`reconnectStarting`) | retirement + `beginShutdown`'s `cancel()` inside the hop | a rung ran after End (`reconnectCount` 1): the cancel had landed before `start` |
+| Android only: keepalive ownership (unit) | `startClockSync` / `PING` for a socket that is not the keepalive's | a clock loop ran for a non-owner socket |
+
+Existing regressions re-run unchanged and green: problem 158's `AuthoritativeSessionTerminationTest[s]`,
+`KeepaliveLivenessTest[s]`, `PingLedgerVectorTest[s]`, `StalledPeerTerminationTest[s]`,
+`SessionCoordinatorNonCooperativeEndTest`; problem 164's `TransmissionStopUnderStalledWriteTest[s]`,
+`VoiceControllerTransmissionStopTest[s]`; Phase 4A's `PeerRevocationTest[s]` and
+`NonCooperativeRevocationTest[s]`; `PairingSessionIntegrationTest[s]`.
+
+### Problem 168 — the iOS 50-press PTT test's synchronisation (a test defect; production unchanged)
+
+| Test | Proves | Detected the defect |
+|---|---|---|
+| `VoiceControllerIntercomTests.testFiftyPttPressesNeverReopenOrCloseTheCaptureDevice` (corrected) | each press and each release is awaited to **completion** — the engine's track state, the count of `VOICE_STATE` `mic_muted` edges on the wire, and the published diagnostics all agree — before the next edge; after every release the track is still silent once the controller has gone quiet; capture opened once, closed never; ≥ 50 enables; no rebuild | the old loop matched a write by name in a log it then cleared; since problem 164 a release usually writes twice, so a stale second write satisfied the next wait, and the next press was offered before the release had been reduced |
+| `testAReleaseAndPressCoalescedWhileTheConsumerIsParkedInAnEnableLeaveTheLatestIntent` (new, deterministic) | with the consumer parked inside a press's enable, a release and a fresh press coalesce: the parked enable lands and nothing follows (latest intent: held). Then the privacy half: a release offered during a parked enable leaves the track silent, the last write a mute | — (pins the interleaving the old loop tripped over; green against the unmodified production source) |
+
+Stress: see STATUS §4 problem 168 for every run count, normal and under CPU load.
+
+**MANUAL REQUIRED — record results in `docs/test-results/`.** None of these has been run.
+
+1. **End Session during connection setup** [OnePlus + second Android phone]. Start discovery on both, and
+   press End Session on one at the moment the other connects, in each of: first pairing (before and during
+   the six-digit screen) and trusted reconnect. Repeat 10 times each. Expect the ending phone to reach the
+   idle screen within ~1 s every time, to show no pairing screen afterwards, and the diagnostics export to
+   show no keepalive activity after End. The other phone sees the session end (BYE or keepalive loss) and
+   never `CONNECTED`.
+2. **End Session during a reconnect** [as 1]. Turn the other phone's Wi-Fi off; while the ending phone shows
+   reconnecting, press End Session. Turn Wi-Fi back on. Expect no reconnect and no dial afterwards
+   (diagnostics export).
+3. **PTT hammering** [OnePlus + helmet unit + second phone with the intercom live]. 100 quick press/release
+   cycles of the helmet PTT and of the on-screen PTT. Expect the peer to hear only while held, the outbound
+   indicator to follow every edge, and the capture device never to reopen (diagnostics export). The iPhone
+   half is **DEFERRED — HARDWARE NOT AVAILABLE**.
+
 ## Phase 5B.2 metadata privacy and secure playback controls — SEC-008 and SEC-010, STATUS problems 165 and 166 (2 December 2026)
 
 ### SEC-008 — `HELLO` carries no device metadata (ADR-012 Amendment A9, PROTOCOL §4.1, problem 165)
@@ -61,6 +119,7 @@ killed) in `a.shutdown()`. A keepalive that `promote` started after `beginShutdo
 hour. This is pre-existing 5B.1 code that SEC-008 and SEC-010 do not touch. It is not fixed and needs
 approval. Until it is fixed, run the network suite under a Gradle test timeout, so that a recurrence fails
 rather than hangs.
+**Fixed in Phase 5B.3** (above; ADR-031 Amendment A1).
 
 **Not automated, recorded honestly.** No real synchronised session runs in the instrumented test (the gate
 is a stand-in; the real gate's answer is `SyncPlaybackTransportOwnershipTest`). No live intercom duck (no

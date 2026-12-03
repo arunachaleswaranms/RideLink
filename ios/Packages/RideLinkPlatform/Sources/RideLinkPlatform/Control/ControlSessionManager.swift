@@ -174,6 +174,16 @@ public actor ControlSessionManager {
     private var readLoopTask: Task<Void, Never>?
     private var keepaliveTask: Task<Void, Never>?
     private var clockSyncTask: Task<Void, Never>?
+    /// STATUS §4 problem 167's test seam: see `LifecycleProbe`. Both nil in production. The synchronous probe
+    /// runs on this actor and may block it; the suspension is awaited only where a test needs this actor to
+    /// let End Session in.
+    private var lifecycleProbe: (@Sendable (LifecycleProbe) -> Void)?
+    private var lifecycleSuspension: (@Sendable (LifecycleProbe) async -> Void)?
+    /// Loops started, and still running, for tests that prove a boundary stopped them (STATUS §4 problem 167).
+    private(set) var keepaliveLoopsStarted = 0
+    private(set) var clockSyncLoopsStarted = 0
+    private(set) var liveKeepaliveLoops = 0
+    private(set) var liveClockSyncLoops = 0
     private var lastPongAtMonoUs: Int64 = .min
     /// ADR-031 §3: the `PING`s whose answer would still count as liveness on this connection.
     private var pingLedger = PingLedger()
@@ -190,13 +200,20 @@ public actor ControlSessionManager {
     /// to one object, and there is deliberately no second RTT tracker anywhere in the codebase.
     private var clockTracker = SessionClockTracker()
     private var endedDeliberately = false
-    /// Distinct from `endedDeliberately` (which also becomes true after an ordinary BYE, where
-    /// this manager stays alive and should accept a future reconnect). `isShutDown` is only ever
-    /// true between `shutdown()` and the next `startListening()`, and it is what guards `promote`
-    /// against a handshake/dedup resolution that was already in flight when `shutdown()` was
-    /// called from completing *after* teardown (this session's brief §9/§10) — no per-candidate
-    /// task is individually cancelled, so this is the backstop.
-    private var isShutDown = false
+    /// The current listening lifetime: replaced by `startListening`, retired by `retireAuthority()` — End
+    /// Session's first act, from the main actor (STATUS §4 problem 167, ADR-031 Amendment A1). A candidate, a
+    /// dial and a reconnect ladder each **capture** the lifetime current when they begin and carry it to their
+    /// promotion, so a promotion that resumes after a successor lifetime has begun still names the one it
+    /// belongs to. Every session-owned registration runs inside `ListeningLifetime.ifLive`; see that type.
+    private let lifetimes = ListeningLifetimeSlot()
+    /// Whether this lifetime's `beginShutdown` has run — the "first call" that starts the courtesy `BYE` once.
+    /// Not the lifetime's own flag: `retireAuthority()` retires that before `beginShutdown` ever runs.
+    private var shutdownBegun = false
+    /// Distinct from `endedDeliberately` (which also becomes true after an ordinary BYE, where this manager
+    /// stays alive and should accept a future reconnect): true from `retireAuthority()` until the next
+    /// `startListening()`. A read of the **current** lifetime, for checks about *now*; a promotion proves the
+    /// lifetime it captured instead.
+    private var isShutDown: Bool { lifetimes.current.isRetired }
     /// SEC-007: the user forgot the peer that owns this listening lifetime. The lifetime is ending, so
     /// nothing more may be promoted in it — in particular not the forgotten phone, which would now
     /// arrive as an unknown identity. A new listening lifetime clears it.
@@ -279,6 +296,8 @@ public actor ControlSessionManager {
         let sessionId: SessionId
         let isLocalLeader: Bool
         let identity: DuplicateConnectionArbiter.Key
+        /// The listening lifetime the promotion belonged to: an activation proves it, never the current one.
+        let lifetime: ListeningLifetime
     }
 
     // MARK: - ADR-030 admission state (SEC-002, SEC-003)
@@ -570,6 +589,14 @@ public actor ControlSessionManager {
 
     public func setOnEvent(_ handler: @escaping @Sendable (ControlEvent) -> Void) { onEvent = handler }
 
+    /// Test seam (STATUS §4 problem 167): installs the lifecycle probe, the suspension, or both.
+    func setLifecycleProbe(
+        _ probe: (@Sendable (LifecycleProbe) -> Void)?, suspension: (@Sendable (LifecycleProbe) async -> Void)? = nil
+    ) {
+        lifecycleProbe = probe
+        lifecycleSuspension = suspension
+    }
+
     public func setOnDiagnosticsChanged(_ handler: @escaping @Sendable (ControlDiagnostics) -> Void) { onDiagnosticsChanged = handler }
 
     private func emit(_ event: ControlEvent) { onEvent?(event) }
@@ -581,10 +608,14 @@ public actor ControlSessionManager {
 
     /// Binds the OS-selected dynamic port and starts accepting inbound candidates. This instance
     /// is reused across sessions (`SessionCoordinator` constructs it once), so a fresh
-    /// `startListening` after a prior `shutdown()` must un-latch `isShutDown` — otherwise
-    /// `promote` would keep refusing every connection this new session ever completes.
+    /// `startListening` after a prior `shutdown()` begins a **new** `ListeningLifetime` — otherwise `promote`
+    /// would keep refusing every connection this new session ever completes — and never revives the old one,
+    /// which a promotion begun in it may still be holding (STATUS §4 problem 167).
     public func startListening(local: LocalHandshakeIdentity) async throws -> UInt16 {
-        isShutDown = false
+        var contended: (@Sendable () -> Void)?
+        if let probe = lifecycleProbe { contended = { probe(.endSessionWaiting) } }
+        let lifetime = lifetimes.begin(onContended: contended)
+        shutdownBegun = false
         lifetimeRevoked = false
         authenticatedRecordBox.reopen()
         closingTask = nil
@@ -616,7 +647,7 @@ public actor ControlSessionManager {
                 } catch {
                     return // the listener itself is gone
                 }
-                self.admitInbound(socket, local: local)
+                self.admitInbound(socket, local: local, lifetime: lifetime)
             }
         }
         return bound.localPort
@@ -624,7 +655,7 @@ public actor ControlSessionManager {
 
     /// ADR-030 §1 again, one stage later: the listener bounds TLS handshakes, and this bounds the
     /// `HELLO` exchanges and grace periods behind them.
-    private func admitInbound(_ socket: ControlConnection, local: LocalHandshakeIdentity) {
+    private func admitInbound(_ socket: ControlConnection, local: LocalHandshakeIdentity, lifetime: ListeningLifetime) {
         let address = socket.remoteHost
         guard trackCandidate(socket, address: address) else {
             refusedCandidates += 1
@@ -632,7 +663,7 @@ public actor ControlSessionManager {
             return
         }
         Task {
-            await self.handleCandidate(socket: socket, local: local, admittedAddress: address)
+            await self.handleCandidate(socket: socket, local: local, admittedAddress: address, lifetime: lifetime)
             self.untrackCandidate(socket)
         }
     }
@@ -660,8 +691,9 @@ public actor ControlSessionManager {
     /// `SessionCoordinator` start a second, nested reconnect loop on top of the one already
     /// running (this session's brief §3). It calls `attemptConnection` instead.
     public func connectTo(host: String, port: UInt16, local: LocalHandshakeIdentity) {
+        let lifetime = lifetimes.current
         Task {
-            let succeeded = await self.attemptConnection(host: host, port: port, local: local)
+            let succeeded = await self.attemptConnection(host: host, port: port, local: local, lifetime: lifetime)
             if !succeeded {
                 // A dial that never connected authenticated nothing, so there is no generation to
                 // retire — nil by construction, not by omission.
@@ -676,7 +708,8 @@ public actor ControlSessionManager {
     /// (`beginReconnect` below), so a failed attempt simply advances the same ladder rather than
     /// triggering another `.linkLost` -> `beginReconnect` cycle.
     private func attemptConnection(
-        host: String, port: UInt16, local: LocalHandshakeIdentity, requireAuthenticated: Bool = false
+        host: String, port: UInt16, local: LocalHandshakeIdentity, lifetime: ListeningLifetime,
+        requireAuthenticated: Bool = false
     ) async -> Bool {
         // A reconnect that the peer's own inbound connection has already completed needs no dial.
         if requireAuthenticated, authenticated { return true }
@@ -687,7 +720,7 @@ public actor ControlSessionManager {
             socket.close()
             return false
         }
-        await handleCandidate(socket: socket, local: local, admittedAddress: nil)
+        await handleCandidate(socket: socket, local: local, admittedAddress: nil, lifetime: lifetime)
         untrackCandidate(socket)
         // SEC-002: a reconnect succeeds only when a session has passed the trust gate again — and
         // since ADR-030 §2 pins this lifetime to its first peer, only that peer can pass it. A socket
@@ -703,7 +736,9 @@ public actor ControlSessionManager {
     ///   is bounded by the arbiter itself (at most 8 identities, one connection per direction each),
     ///   and holding the slot through it made back-to-back reconnects refuse the peer's fresh
     ///   connection while its previous one was still in grace.
-    private func handleCandidate(socket: ControlConnection, local: LocalHandshakeIdentity, admittedAddress: String?) async {
+    private func handleCandidate(
+        socket: ControlConnection, local: LocalHandshakeIdentity, admittedAddress: String?, lifetime: ListeningLifetime
+    ) async {
         var admission = admittedAddress
         func releaseAdmission() {
             if let address = admission { candidateAdmission.release(address) }
@@ -765,7 +800,7 @@ public actor ControlSessionManager {
             // peer is stored needs the user's explicit pairing mode), both before the candidate may
             // take part in duplicate resolution at all.
             if isExpectedPeer(candidate), permitsPairing(candidate, pairingIdentity: activeIsPairing ? activeIdentity : nil) {
-                await resolveCandidate(candidate)
+                await resolveCandidate(candidate, lifetime: lifetime)
             } else {
                 refuseQuietly(socket, code: errorCodeUntrustedPeer)
             }
@@ -904,7 +939,7 @@ public actor ControlSessionManager {
         return candidate.key == expected
     }
 
-    private func resolveCandidate(_ candidate: DuplicateConnectionArbiter.Candidate) async {
+    private func resolveCandidate(_ candidate: DuplicateConnectionArbiter.Candidate, lifetime: ListeningLifetime) async {
         switch await arbiter.register(candidate) {
         case .awaitingRival(let registered, let displaced):
             // SEC-003: a newer candidate from the same identity displaces an older one, which is
@@ -912,11 +947,11 @@ public actor ControlSessionManager {
             if let displaced { closeLoser(displaced) }
             try? await Task.sleep(nanoseconds: DuplicateConnectionArbiter.gracePeriodNs)
             if let lone = await arbiter.finalizeIfStillLone(registered) {
-                await promote(lone)
+                await promote(lone, lifetime: lifetime)
             }
         case .survivor(let winner, let loser):
             if let loser { closeLoser(loser) }
-            await promote(winner)
+            await promote(winner, lifetime: lifetime)
         case .tieRetry(_, let toClose):
             // Both sockets in the tie, not just this one: the rival's would otherwise be left open.
             toClose.forEach { $0.socket.close() }
@@ -983,11 +1018,23 @@ public actor ControlSessionManager {
         case pinRefused(String)
     }
 
-    private func promote(_ candidate: DuplicateConnectionArbiter.Candidate) async {
+    /// Makes `candidate` the session in `lifetime` — the listening lifetime it was accepted or dialled in, never
+    /// whichever happens to be current now.
+    ///
+    /// STATUS §4 problem 167 (ADR-031 Amendment A1): ADR-031 §1 re-proved End Session's latch once, at entry,
+    /// and `retireAuthority()` runs concurrently with this actor — so authority retired mid-promotion still met
+    /// a pairing prompt, `peerTrusted`, the read and keepalive loops and an activation published after it, and
+    /// a promotion begun in an ended lifetime could take its successor's slot. Now every step that creates
+    /// something the session owns runs inside `ListeningLifetime.ifLive` on the captured `lifetime`, which
+    /// `retireAuthority()` retires first: such a step either completes before End Session — and `beginShutdown`,
+    /// running on this actor after it, cancels what it created — or never runs.
+    private func promote(_ candidate: DuplicateConnectionArbiter.Candidate, lifetime: ListeningLifetime) async {
         guard case .success(let remotePeerId, _, let sessionId, let leaderPeerId, let peerSpki, let handshakePin) =
             candidate.outcome else { return }
-        // ADR-031 §1: End Session latches the lifetime from the main actor before this actor hears of it.
-        guard !isShutDown, !authenticatedRecordBox.isLatched else {
+        if let suspension = lifecycleSuspension { await suspension(.promotionEntered) }
+        // ADR-031 §1: End Session latches the lifetime from the main actor before this actor hears of it — the
+        // lifetime this candidate belongs to, not the one current now (Amendment A1).
+        guard !lifetime.isRetired, !authenticatedRecordBox.isLatched else {
             candidate.socket.close()
             return
         }
@@ -1076,45 +1123,57 @@ public actor ControlSessionManager {
             }
             return
         }
-        activeSocket = candidate.socket
-        // Ends any ladder in progress, not merely its budget (STATUS §4 problem 125). This promotion
-        // may be the peer's inbound dial, which reconnects the session without this side's ladder
-        // ever succeeding; a bare reset() left that ladder dialling inside the live session with a
-        // fresh 120 s, after which it reported `.disconnected` into a connected session and left the
-        // next link loss with no budget at all. Synchronous and adjacent to the ownership change —
-        // no `await` between them — so a pending exhaustion is ordered against it
-        // (`commitReconnectExhaustion`).
-        //
-        // It does **not** refill the budget: promotion is not authentication, and a slot taken by a
-        // pairing nobody confirms must not refill the ladder (SEC-002, CLAUDE.md rule 30). The refill is
-        // `activateAuthenticatedSession`'s `reset()`.
-        reconnectController.connectionPromoted(refillBudget: false)
-        activeIdentity = identity
-        activeIsPairing = pairingRequired
-        activeSessionId = sessionId
-        endedDeliberately = false
-        clockTracker.reset()
-        authenticatedRecordBox.clear()
-        lastPongAtMonoUs = monotonicNowUs()
-        pingLedger.clear()
-        keepaliveWriteInFlight = false
-        preAuthBudget = PreAuthenticationFrameBudget()
-
-        let isLeader = leaderPeerId.value == localPeerId.value
-        pendingActivation = PendingActivation(
-            socket: candidate.socket, remotePeerId: remotePeerId, sessionId: sessionId, isLocalLeader: isLeader,
-            identity: identity)
-        updateDiagnostics {
-            $0.transportLabel = self.channel.transportLabel
-            // Deliberately `.connecting`, not `.connected`: the socket is up and the peer is
-            // identified, but nothing has authenticated it yet. Only
-            // `activateAuthenticatedSession` may claim `.connected`.
-            $0.controlState = .connecting
-            $0.remotePeerId = remotePeerId.description
-            $0.isLocalLeader = isLeader
-            $0.peerIdentityPrefix = peerSpki.description
-            $0.negotiatedProtocol = candidate.socket.security?.negotiatedProtocolDescription
+        // The slot is written only while the candidate's lifetime is live, atomically with `retireAuthority()`:
+        // End Session either finds this slot (and `beginShutdown` closes it) or the candidate is closed here.
+        let tookSlot: Void? = lifetime.ifLive {
+            activeSocket = candidate.socket
+            // Ends any ladder in progress, not merely its budget (STATUS §4 problem 125). This promotion
+            // may be the peer's inbound dial, which reconnects the session without this side's ladder
+            // ever succeeding; a bare reset() left that ladder dialling inside the live session with a
+            // fresh 120 s, after which it reported `.disconnected` into a connected session and left the
+            // next link loss with no budget at all. Synchronous and adjacent to the ownership change —
+            // no `await` between them — so a pending exhaustion is ordered against it
+            // (`commitReconnectExhaustion`).
+            //
+            // It does **not** refill the budget: promotion is not authentication, and a slot taken by a
+            // pairing nobody confirms must not refill the ladder (SEC-002, CLAUDE.md rule 30). The refill is
+            // `activateAuthenticatedSession`'s `reset()`.
+            reconnectController.connectionPromoted(refillBudget: false)
+            activeIdentity = identity
+            activeIsPairing = pairingRequired
+            activeSessionId = sessionId
+            endedDeliberately = false
         }
+        guard tookSlot != nil else {
+            candidate.socket.close()
+            return
+        }
+        lifecycleProbe?(.promotionDecided)
+        let isLeader = leaderPeerId.value == localPeerId.value
+        let prepared: Void? = lifetime.ifLive {
+            clockTracker.reset()
+            authenticatedRecordBox.clear()
+            lastPongAtMonoUs = monotonicNowUs()
+            pingLedger.clear()
+            keepaliveWriteInFlight = false
+            preAuthBudget = PreAuthenticationFrameBudget()
+            pendingActivation = PendingActivation(
+                socket: candidate.socket, remotePeerId: remotePeerId, sessionId: sessionId, isLocalLeader: isLeader,
+                identity: identity, lifetime: lifetime)
+            updateDiagnostics {
+                $0.transportLabel = self.channel.transportLabel
+                // Deliberately `.connecting`, not `.connected`: the socket is up and the peer is
+                // identified, but nothing has authenticated it yet. Only
+                // `activateAuthenticatedSession` may claim `.connected`.
+                $0.controlState = .connecting
+                $0.remotePeerId = remotePeerId.description
+                $0.isLocalLeader = isLeader
+                $0.peerIdentityPrefix = peerSpki.description
+                $0.negotiatedProtocol = candidate.socket.security?.negotiatedProtocolDescription
+            }
+        }
+        // Retired since the slot was taken: End Session read `activeSocket` and is closing it.
+        guard prepared != nil else { return }
 
         if pairingRequired {
             // PROTOCOL §4.5: pairing runs only on the surviving connection, so this is decided here —
@@ -1123,16 +1182,28 @@ public actor ControlSessionManager {
             //
             // The exchange is armed *before* the read loop starts, so a PAIR_REQUEST that arrives
             // immediately cannot be dropped for want of an exchange to hand it to.
-            await beginPairing(socket: candidate.socket, remotePeerId: remotePeerId, peerSpki: peerSpki)
-            // `beginPairing` fails closed when the exporter is unavailable, and that closes the
-            // connection. There is nothing left to run loops over.
+            let begun = await beginPairing(
+                socket: candidate.socket, remotePeerId: remotePeerId, peerSpki: peerSpki, lifetime: lifetime)
+            if let suspension = lifecycleSuspension { await suspension(.pairingBegun) }
+            guard begun else { return }
+        }
+
+        // The read loop and keepalive belong to the **transport**: PROTOCOL §4.5's pairing frames
+        // arrive on this same connection, and a link that dies mid-pairing still has to be noticed.
+        // Everything that presumes an authenticated peer — the ARCHITECTURE §7.1 clock burst —
+        // waits for the trust gate instead. Inside the fence, and re-proved there after `beginPairing`'s
+        // suspension: End Session may have run on this actor while it waited (STATUS §4 problem 167).
+        lifetime.ifLive {
+            // `beginPairing` fails closed when the exporter is unavailable, and that closes the connection;
+            // a link loss or a revocation since the decision has ended it too. Nothing to run loops over.
             guard activeSocket === candidate.socket else { return }
+            lifecycleProbe?(.promotionRegistering)
             startTransportLoops(socket: candidate.socket, sessionId: sessionId)
-        } else {
-            // `.trusted`, re-proved above with no suspension since.
-            startTransportLoops(socket: candidate.socket, sessionId: sessionId)
-            emit(.peerTrusted(remotePeerId: remotePeerId))
-            activateAuthenticatedSession()
+            if !pairingRequired {
+                // `.trusted`, re-proved above with no suspension since.
+                emit(.peerTrusted(remotePeerId: remotePeerId))
+                activateAuthenticatedSession()
+            }
         }
     }
 
@@ -1203,7 +1274,15 @@ public actor ControlSessionManager {
     /// It activates the connection that is **already open** — no second dial, no second handshake,
     /// no second exporter.
     private func activateAuthenticatedSession() {
-        guard let pending = pendingActivation, activeSocket === pending.socket else { return }
+        guard let pending = pendingActivation else { return }
+        // STATUS §4 problem 167: the whole activation — the record, `.connected` and the clock loop — runs
+        // inside the fence of the lifetime the promotion belonged to, so End Session either retires the session
+        // this creates (announcing it once, after `.connected`) or this never runs. Re-entrant from `promote`.
+        pending.lifetime.ifLive { activate(pending) }
+    }
+
+    private func activate(_ pending: PendingActivation) {
+        guard activeSocket === pending.socket else { return }
         pendingActivation = nil
         // ADR-023 §3: a fresh, strictly-increasing generation per activation — including a
         // reconnect's re-authentication of the *same* wire session_id. Anything scoped to a bulk
@@ -1217,6 +1296,7 @@ public actor ControlSessionManager {
         guard authenticatedRecordBox.install(
             AuthenticatedConnection(connection: pending.socket, generation: authenticationGeneration))
         else { return }
+        lifecycleProbe?(.activationInstalled)
         // ADR-030 §2: the first peer to pass the trust gate owns this listening lifetime, and only a
         // real authentication refills the reconnect budget (SEC-002).
         if expectedPeer == nil { expectedPeer = pending.identity }
@@ -1266,7 +1346,13 @@ public actor ControlSessionManager {
     /// Starts PROTOCOL §4.5 pairing on the surviving connection. The six digits come from the TLS
     /// exporter for **this** handshake (§4.5.1), which is what makes the comparison a real
     /// channel-binding check rather than decoration.
-    private func beginPairing(socket: ControlConnection, remotePeerId: PeerId, peerSpki: SpkiHash) async {
+    ///
+    /// - Returns: whether the pairing is under way on `socket` — false when it failed closed (the connection is
+    ///   then closed) or `lifetime` had already ended (STATUS §4 problem 167: no prompt, no `pairingRequired`
+    ///   and no deadline for a lifetime End Session retired; End Session is closing the connection).
+    private func beginPairing(
+        socket: ControlConnection, remotePeerId: PeerId, peerSpki: SpkiHash, lifetime: ListeningLifetime
+    ) async -> Bool {
         let exchange = PairingExchange(
             remotePeerId: remotePeerId,
             peerIdentitySpkiSha256: peerSpki,
@@ -1274,15 +1360,27 @@ public actor ControlSessionManager {
             trustedPeers: trustedPeers,
             nowEpochSeconds: nowEpochSeconds
         )
-        pairing = exchange
-        switch exchange.begin(derivedSas6: socket.security?.deriveSas6()) {
-        case .failed(let code):
-            await failPairing(socket: socket, code: code)
-        default:
-            guard let sas6 = exchange.sas6 else { return }
+        let derivedSas6 = socket.security?.deriveSas6()
+        // Published only while the lifetime is live, atomically with `retireAuthority()`; the one write
+        // (`PAIR_REQUEST`) stays outside, because End Session never waits on the network.
+        let begun: (step: PairingExchange.Step, published: Bool)? = lifetime.ifLive {
+            pairing = exchange
+            let step = exchange.begin(derivedSas6: derivedSas6)
+            if case .failed = step { return (step, false) }
+            guard let sas6 = exchange.sas6 else { return (step, false) }
             updatePairingPrompt(PairingPrompt(sas6: sas6, remotePeerId: remotePeerId, peerDisplayName: exchange.peerDisplayName))
             emit(.pairingRequired(remotePeerId: remotePeerId))
             armPairingDeadline(socket: socket, exchange: exchange)
+            return (step, true)
+        }
+        guard let begun else { return false }
+        switch begun.step {
+        case .failed(let code):
+            await failPairing(socket: socket, code: code)
+            return false
+        default:
+            // Unchanged from before the fence: no six digits means nothing to show and nothing to send.
+            guard begun.published else { return true }
             if socket.isInitiator, let local = localIdentity {
                 try? await socket.writeFrame(
                     ControlMessages.pairRequest(
@@ -1296,6 +1394,7 @@ public actor ControlSessionManager {
                     )
                 )
             }
+            return true
         }
     }
 
@@ -1720,6 +1819,9 @@ public actor ControlSessionManager {
     }
 
     private func keepaliveLoop(socket: ControlConnection) async {
+        keepaliveLoopsStarted += 1
+        liveKeepaliveLoops += 1
+        defer { liveKeepaliveLoops -= 1 }
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: Self.keepaliveIntervalNs)
             if Task.isCancelled { return }
@@ -1735,6 +1837,9 @@ public actor ControlSessionManager {
     }
 
     private func clockSyncLoop(socket: ControlConnection) async {
+        clockSyncLoopsStarted += 1
+        liveClockSyncLoops += 1
+        defer { liveClockSyncLoops -= 1 }
         await runClockBurst(socket: socket) // ARCHITECTURE §7.1: 11 samples at CONNECTING
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: Self.clockResyncIntervalNs)
@@ -1804,6 +1909,10 @@ public actor ControlSessionManager {
     /// link still proves itself. The write is one of the connection's owned writes, so `shutdown` joins it
     /// once the close has ended it; `keepalive` marks it as the one keepalive write allowed in flight.
     private func sendPingAndAwait(socket: ControlConnection, timeoutMs: Int64, keepalive: Bool = false) async throws -> ClockSync.Sample {
+        // STATUS §4 problem 167: a loop still running between its cancellation and observing it — a clock burst's
+        // ping tasks are unstructured and are not cancelled with it — issues nothing into the ledger and
+        // registers no waiter for a connection that is no longer this session's, or once authority is retired.
+        guard !isShutDown, activeSocket === socket else { throw ControlTransportError.notReady }
         let now = monotonicNowUs()
         let proposed = pingLedger.issue(proposedT1: now, nowUs: now)
         if keepalive { keepaliveWriteInFlight = true }
@@ -1864,21 +1973,37 @@ public actor ControlSessionManager {
     /// back to this same, already-running ladder instead of emitting an event that could start a
     /// second one (this session's brief §3).
     public func beginReconnect(local: LocalHandshakeIdentity, host: String, port: UInt16) async {
-        // ADR-031 §1: an ended session is never reactivated by a ladder started after its end.
-        guard !isShutDown, !authenticatedRecordBox.isLatched else { return }
+        // ADR-031 §1: an ended session is never reactivated by a ladder started after its end. Amendment A1
+        // (STATUS §4 problem 167): `retireAuthority()` runs concurrently with this actor, so the lifetime is
+        // captured, proved here, and the ladder is started **inside its fence** — the check and the start one
+        // step against `retire()` — then proved by every rung, which dials nothing once it has ended, and by the
+        // budget's verdict. The fence is the check that matters: this actor is free across any suspension before
+        // the start (`.reconnectStarting` stands in for one), so End Session's retirement *and* `beginShutdown`'s
+        // `cancel()` can both land before it. Retirement precedes that cancel, so either the ladder started first
+        // and the cancel ends it, or the fence refuses and nothing starts. (`ReconnectController.start` is
+        // synchronous since STATUS §4 problem 125, which is what lets the fence hold it, as on Android; the
+        // security branch's actor-hop `admit` closure is therefore not needed.)
+        let lifetime = lifetimes.current
+        guard !lifetime.isRetired, !authenticatedRecordBox.isLatched else { return }
+        lifecycleProbe?(.reconnectAdmitted)
+        guard !lifetime.isRetired else { return }
         updateDiagnostics { $0.controlState = .reconnecting }
-        reconnectController.start(
-            onAttempt: { [weak self] in
-                guard let self else { return true }
-                // Published per attempt: publishing once, at ladder start, left the card one ladder
-                // behind (STATUS §4 problem 125).
-                await self.publishReconnectCount()
-                return await self.attemptConnection(host: host, port: port, local: local, requireAuthenticated: true)
-            },
-            onExhausted: { [weak self] run in
-                await self?.commitReconnectExhaustion(run)
-            }
-        )
+        if let suspension = lifecycleSuspension { await suspension(.reconnectStarting) }
+        lifetime.ifLive {
+            reconnectController.start(
+                onAttempt: { [weak self] in
+                    guard let self, !lifetime.isRetired else { return true }
+                    // Published per attempt: publishing once, at ladder start, left the card one ladder
+                    // behind (STATUS §4 problem 125).
+                    await self.publishReconnectCount()
+                    return await self.attemptConnection(
+                        host: host, port: port, local: local, lifetime: lifetime, requireAuthenticated: true)
+                },
+                onExhausted: { [weak self] run in
+                    await self?.commitReconnectExhaustion(run, in: lifetime)
+                }
+            )
+        }
         publishReconnectCount()
     }
 
@@ -1889,16 +2014,22 @@ public actor ControlSessionManager {
     /// re-entrancy point at which an inbound `promote` can run, and a stale `.disconnected` plus
     /// `.reconnectBudgetExhausted` would then fall on the promoted session. So the effects commit
     /// only in one synchronous stretch of this actor — no `await` between the check and the writes —
-    /// and only while no connection is active, the manager is not shut down, and `run` is still the
-    /// run that owns the budget (`ReconnectController.commitExhaustion`, checked and ended at once).
-    /// `promote` ends the run synchronously beside its own ownership change, so the two are totally
-    /// ordered: either the exhaustion commits first, and a later promotion is an ordinary fresh
+    /// and only while no connection is active, the lifetime the ladder began in is live, and `run` is
+    /// still the run that owns the budget (`ReconnectController.commitExhaustion`, checked and ended at
+    /// once). `promote` ends the run synchronously beside its own ownership change, so the two are
+    /// totally ordered: either the exhaustion commits first, and a later promotion is an ordinary fresh
     /// connection, or the promotion ended the run first, and this does nothing.
-    private func commitReconnectExhaustion(_ run: ReconnectRun) async {
+    ///
+    /// The verdict is announced inside the lifetime's fence (ADR-031 Amendment A1, STATUS §4 problem 167),
+    /// so a retirement either precedes it (nothing is announced) or follows it (End Session then sets
+    /// `.ended` and announces its own boundary). Mirrors Android's `onExhausted`.
+    private func commitReconnectExhaustion(_ run: ReconnectRun, in lifetime: ListeningLifetime) async {
         await reconnectExhaustionHook()
-        guard !isShutDown, activeSocket == nil, reconnectController.commitExhaustion(run) else { return }
-        updateDiagnostics { $0.controlState = .disconnected }
-        emit(.reconnectBudgetExhausted)
+        lifetime.ifLive {
+            guard activeSocket == nil, reconnectController.commitExhaustion(run) else { return }
+            updateDiagnostics { $0.controlState = .disconnected }
+            emit(.reconnectBudgetExhausted)
+        }
     }
 
     private func publishReconnectCount() {
@@ -1994,7 +2125,11 @@ public actor ControlSessionManager {
     /// Mirrors the authority half of Android's `ControlSessionManager.beginShutdown`.
     @discardableResult
     public nonisolated func retireAuthority() -> Int64? {
-        authenticatedRecordBox.retireAndLatch()
+        // First, and under the lifetime's fence (ADR-031 Amendment A1): a registration still inside it on the
+        // actor finishes before this returns — so the record it installed is retired below, and `beginShutdown`
+        // sees and stops everything it created — and none can start after. Never waits on the network.
+        lifetimes.current.retire()
+        return authenticatedRecordBox.retireAndLatch()
     }
 
     /// The actor-isolated rest of End Session's first step (ADR-031 §1): authority retired (again —
@@ -2004,8 +2139,8 @@ public actor ControlSessionManager {
     /// Everything before the reconnect controller's `await` happens in one actor turn.
     public func beginShutdown(reason: String = byeReasonShutdown) async {
         retireAuthority()
-        let firstCall = !isShutDown
-        isShutDown = true
+        let firstCall = !shutdownBegun
+        shutdownBegun = true
         endedDeliberately = true
         pendingActivation = nil
         pairing = nil
@@ -2083,6 +2218,12 @@ public actor ControlSessionManager {
         // Bounded now that the connection is closed: the close is what ends a send the peer never drained.
         await socket?.awaitWritesSettled()
         failAllPendingPings(with: ControlTransportError.notReady)
+        // CLAUDE.md rule 21, STATUS §4 problem 167: cancellation is a request and these joins are the proof. Both
+        // loops were cancelled by `beginShutdown`, every waiter either could park on has been failed, and no new
+        // `PING` can be issued once authority is retired, so neither outlives this. The read loop is not joined,
+        // exactly as on Android: it may be delivering a frame downstream, which is not this method's to wait on.
+        await keepaliveTask?.value
+        await clockSyncTask?.value
         updateDiagnostics { $0 = ControlDiagnostics(); $0.controlState = .ended }
     }
 }

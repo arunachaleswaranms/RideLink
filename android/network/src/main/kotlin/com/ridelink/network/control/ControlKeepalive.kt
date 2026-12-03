@@ -7,6 +7,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.io.IOException
 
 /**
  * PROTOCOL §1's keepalive and ARCHITECTURE §7.1's clock bursts for the one surviving control connection,
@@ -28,7 +29,7 @@ import kotlinx.coroutines.launch
  *   bounded: a stalled transport holds one keepalive write, never a queue of them.
  *
  * `origin/main` fixed the second of these independently (STATUS §4 problem 137, ADR-007 Amendment A3) and
- * added a third, kept here: each round trip goes through [PingWaiters.awaitRoundTrip], whose timeout bounds
+ * added a third, kept here: each round trip goes through [PingWaiters.awaitRegistered], whose timeout bounds
  * the **whole** round trip — waiting for the write lock, the write and the `PONG` — so a `PING` queued behind
  * another stalled write gives up on time. The two fixes are merged, not stacked, and neither rule is
  * weakened: one loop, one in-flight `PING`, one waiter registry, and only a correlated `PONG` counts.
@@ -36,6 +37,11 @@ import kotlinx.coroutines.launch
  * Every connection boundary calls [stop]: both loops cancelled, every held `PING` forgotten, every waiter
  * failed — so nothing from one connection can be answered on, or keep alive, the next. [awaitStopped] joins
  * the loops once the socket under them is closed, which is what ends a write they were parked in.
+ *
+ * **Both loops and every held `PING` belong to one connection** (STATUS §4 problem 167): [startKeepalive]
+ * names it, [stop] clears it, and a clock loop for any other connection, or a `PING` issued by a loop that is
+ * still running between its cancellation and observing it, is refused rather than registered — the same
+ * late-registration shape as problem 167 itself, one class down.
  */
 internal class ControlKeepalive(
     private val scope: CoroutineScope,
@@ -52,6 +58,9 @@ internal class ControlKeepalive(
 ) {
     private val ledger = PingLedger() // guarded by itself
     private val pingWaiters = PingWaiters()
+
+    /** The connection the loops and the ledger serve, or null after [stop]. Guarded by [ledger]'s monitor. */
+    private var owner: ControlSocket? = null
 
     @Volatile
     private var lastPongAtMonoUs: Long = Long.MIN_VALUE
@@ -76,29 +85,47 @@ internal class ControlKeepalive(
     /** Whether a keepalive loop is running — for tests that prove a boundary stopped it. */
     val keepaliveRunning: Boolean get() = keepaliveJob?.isActive == true
 
+    /** Whether a clock-sync loop is running — for tests that prove a boundary stopped it (STATUS §4 problem 167). */
+    val clockSyncRunning: Boolean get() = clockSyncJob?.isActive == true
+
     /** Test seam: records a `PING` as if it had just been written, with [proposedT1] as its `t1`. */
     internal fun issueForTest(proposedT1: Long): Long = synchronized(ledger) { ledger.issue(proposedT1, monotonicNowUs()) }
 
     /** A newly promoted transport: everything from the previous one forgotten, then a fresh keepalive. */
     fun startKeepalive(socket: ControlSocket) {
         stop()
-        lastPongAtMonoUs = monotonicNowUs()
-        keepaliveJob = scope.launch { keepaliveLoop(socket) }
+        synchronized(ledger) {
+            owner = socket
+            lastPongAtMonoUs = monotonicNowUs()
+            keepaliveJob = scope.launch { keepaliveLoop(socket) }
+        }
     }
 
-    /** ARCHITECTURE §7.1, for a connection that has passed the trust gate. */
+    /**
+     * ARCHITECTURE §7.1, for a connection that has passed the trust gate — and only the one the keepalive is
+     * serving: after [stop], or for any other socket, nothing is started (STATUS §4 problem 167).
+     */
     fun startClockSync(socket: ControlSocket) {
-        clockSyncJob = scope.launch { clockSyncLoop(socket) }
+        synchronized(ledger) {
+            if (owner !== socket) return
+            clockSyncJob = scope.launch { clockSyncLoop(socket) }
+        }
     }
 
     /**
      * A connection boundary. Cancels both loops (a write one of them is parked in ends when its socket is
-     * closed), forgets every held `PING` and fails every waiter rather than leaving it to time out.
+     * closed), forgets every held `PING` and fails every waiter rather than leaving it to time out. The owner
+     * is cleared with the ledger, under its monitor, so no `PING` can be issued for the ended connection after.
      */
     fun stop() {
-        keepaliveJob?.cancel()
-        clockSyncJob?.cancel()
-        synchronized(ledger) { ledger.clear() }
+        val (keepaliveLoop, clockLoop) =
+            synchronized(ledger) {
+                owner = null
+                ledger.clear()
+                keepaliveJob to clockSyncJob
+            }
+        keepaliveLoop?.cancel()
+        clockLoop?.cancel()
         pingWaiters.failAll()
     }
 
@@ -175,18 +202,26 @@ internal class ControlKeepalive(
 
     /**
      * The `t1` is issued by the ledger and the waiter registered **before** the frame is written, with no
-     * suspension between them a `PONG` could race through ([PingWaiters.awaitRoundTrip]). Its timeout bounds
-     * the whole round trip, write included (STATUS §4 problem 137). A write failure or a timeout removes the
-     * waiter and rethrows; the ledger entry deliberately stays, so a late answer within PROTOCOL §1's 6 s still
-     * proves liveness even though it is too late to be a clock sample.
+     * suspension between them a `PONG` could race through — and all three only while [socket] is still the
+     * connection this keepalive serves, under the monitor [stop] clears it in (STATUS §4 problem 167), so a
+     * boundary's [PingWaiters.failAll] cannot run between the proof and the registration and miss the waiter.
+     * The timeout bounds the whole round trip, write included ([PingWaiters.awaitRegistered], STATUS §4
+     * problem 137). A write failure or a timeout removes the waiter and rethrows; the ledger entry
+     * deliberately stays, so a late answer within PROTOCOL §1's 6 s still proves liveness even though it is
+     * too late to be a clock sample.
      */
     private suspend fun sendPingAndAwait(
         socket: ControlSocket,
         timeoutMs: Long,
     ): ClockSync.Sample {
-        val now = monotonicNowUs()
-        val t1 = synchronized(ledger) { ledger.issue(now, now) }
-        return pingWaiters.awaitRoundTrip(t1, timeoutMs) { writePing(socket, t1) }
+        val (t1, deferred) =
+            synchronized(ledger) {
+                if (owner !== socket) throw IOException("connection ended")
+                val now = monotonicNowUs()
+                val issued = ledger.issue(now, now)
+                issued to pingWaiters.register(issued)
+            }
+        return pingWaiters.awaitRegistered(t1, deferred, timeoutMs) { writePing(socket, t1) }
     }
 
     private companion object {

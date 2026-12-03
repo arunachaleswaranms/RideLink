@@ -41,13 +41,26 @@ final class VoiceControllerIntercomTests: XCTestCase {
         let generationBefore = await harness.controller.currentDiagnostics().voiceSessionPrefix
         await harness.engine.clearCalls()
 
-        for _ in 0..<pressCount {
+        // STATUS §4 problem 168: each edge is awaited until the controller has **finished** it — the track in the
+        // edge's state, its `VOICE_STATE` on the wire, and the consumer's diagnostics published — never until a
+        // matching string merely appears in the call log. Since problem 164 a release is usually written twice
+        // (the gate task's silence, then the consumer's own decision), and the old loop could match the first,
+        // clear the log, and press again while the second was still to come; the press then legitimately
+        // coalesced the unprocessed release away (one mailbox slot per kind — the latest intent wins), no write
+        // was due, and the loop waited for one that correctly never came. See
+        // `testAReleaseAndPressCoalescedWhileTheConsumerIsParkedInAnEnableLeaveTheLatestIntent`.
+        let baseline = await harness.wireMicMuted()
+        for press in 1...pressCount {
             harness.controller.setPushToTalkHeld(true)
-            try await harness.awaitEngineCall("setMicrophoneMuted(false)")
+            try await harness.awaitEdgeFinished(held: true, wireEdges: baseline.enabled + press)
             harness.controller.setPushToTalkHeld(false)
-            try await harness.awaitEngineCall("setMicrophoneMuted(true)")
-            await harness.engine.clearCalls()
+            try await harness.awaitEdgeFinished(held: false, wireEdges: baseline.muted + press)
+            await harness.settle()
+            let stillMuted = await harness.engine.mutedState()
+            XCTAssertEqual(stillMuted, true, "press \(press): nothing re-enabled the track after its release finished")
         }
+        let enables = await harness.engine.recordedCalls().filter { $0 == "setMicrophoneMuted(false)" }.count
+        XCTAssertGreaterThanOrEqual(enables, pressCount, "every press reached the engine as a track-enable")
 
         counts = await harness.audio.captureCounts()
         XCTAssertEqual(1, counts.opened, "\(pressCount) presses must not reopen capture")
@@ -61,6 +74,59 @@ final class VoiceControllerIntercomTests: XCTestCase {
             engineCalls.contains(where: { $0.hasPrefix("start(") || $0 == "stop" || $0 == "release" }),
             "PTT must not rebuild the peer connection"
         )
+        await harness.controller.shutdown()
+    }
+
+    /// STATUS §4 problem 168's actual interleaving, made deterministic. The consumer's enable for a press is parked
+    /// inside the engine call — holding the track-write lock — when a release and then a fresh press arrive. The
+    /// mailbox keeps one slot per kind, so the press replaces the release: the latest intent is "held", the gate
+    /// task's projection is open, and no silence and no second write is due. The track must end enabled, with
+    /// nothing written after the parked enable. Then the privacy half (ADR-021 Amendment A10): an enable parked
+    /// when its release arrives is never left standing behind that release.
+    func testAReleaseAndPressCoalescedWhileTheConsumerIsParkedInAnEnableLeaveTheLatestIntent() async throws {
+        let harness = try await Harness(policy: .modeC)
+        await harness.controller.start()
+        try await harness.awaitEngineCall("createOffer")
+        try await harness.awaitDiagnostics { $0.micMuted && !$0.transmitting }
+
+        await harness.engine.armMuteGate(on: false)
+        harness.controller.setPushToTalkHeld(true)
+        try await harness.awaitCondition { await harness.engine.isParkedOnMute() }
+        await harness.engine.clearCalls()
+        harness.controller.setPushToTalkHeld(false)
+        harness.controller.setPushToTalkHeld(true)
+        await harness.engine.openMuteGate()
+        try await harness.awaitDiagnostics { $0.pttHeld && $0.transmitting }
+        await harness.settle()
+
+        let coalesced = await harness.engine.recordedCalls().filter { $0.hasPrefix("setMicrophoneMuted") }
+        XCTAssertEqual(coalesced, ["setMicrophoneMuted(false)"], "the parked enable lands, and nothing follows it")
+        let enabled = await harness.engine.mutedState()
+        XCTAssertEqual(enabled, false, "the track is the latest intent: held")
+
+        // The privacy half.
+        let held = await harness.wireMicMuted()
+        harness.controller.setPushToTalkHeld(false)
+        try await harness.awaitEdgeFinished(held: false, wireEdges: held.muted + 1)
+        let before = await harness.wireMicMuted()
+        await harness.engine.armMuteGate(on: false)
+        harness.controller.setPushToTalkHeld(true)
+        try await harness.awaitCondition { await harness.engine.isParkedOnMute() }
+        harness.controller.setPushToTalkHeld(false)
+        await harness.engine.openMuteGate()
+        try await harness.awaitCondition {
+            let wire = await harness.wireMicMuted()
+            let diagnostics = await harness.controller.currentDiagnostics()
+            return wire.muted > before.muted && !diagnostics.pttHeld && diagnostics.micMuted
+        }
+        await harness.settle()
+        let muted = await harness.engine.mutedState()
+        XCTAssertEqual(muted, true, "a release that arrived during the enable silences the track")
+        let last = await harness.engine.recordedCalls().last(where: { $0.hasPrefix("setMicrophoneMuted") })
+        XCTAssertEqual(last, "setMicrophoneMuted(true)", "no enable is left standing behind its release")
+        let counts = await harness.audio.captureCounts()
+        XCTAssertEqual(1, counts.opened, "never reopened")
+        XCTAssertEqual(0, counts.closed, "never closed")
         await harness.controller.shutdown()
     }
 
@@ -366,6 +432,29 @@ final class VoiceControllerIntercomTests: XCTestCase {
 
         func awaitEngineCall(_ call: String) async throws {
             try await awaitCondition { await self.engine.recordedCalls().contains(call) }
+        }
+
+        /// How many `VOICE_STATE`s have reached the wire with `mic_muted` false and true.
+        func wireMicMuted() async -> (enabled: Int, muted: Int) {
+            var enabled = 0
+            var muted = 0
+            for signal in await transport.sentSignals() {
+                guard case .state(_, _, let micMuted, _) = signal else { continue }
+                if micMuted { muted += 1 } else { enabled += 1 }
+            }
+            return (enabled, muted)
+        }
+
+        /// A PTT edge, finished: the track in its state, at least `wireEdges` `VOICE_STATE`s of its `mic_muted`
+        /// on the wire, and the consumer's diagnostics published for it (STATUS §4 problem 168).
+        func awaitEdgeFinished(held: Bool, wireEdges: Int) async throws {
+            try await awaitCondition {
+                guard await self.engine.mutedState() == !held else { return false }
+                let wire = await self.wireMicMuted()
+                guard (held ? wire.enabled : wire.muted) >= wireEdges else { return false }
+                let diagnostics = await self.controller.currentDiagnostics()
+                return diagnostics.pttHeld == held && diagnostics.micMuted == !held
+            }
         }
 
         func awaitSent(_ predicate: @escaping @Sendable (VoiceSignal) -> Bool) async throws {

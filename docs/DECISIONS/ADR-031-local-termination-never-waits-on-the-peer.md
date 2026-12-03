@@ -192,3 +192,102 @@ peer that can read our `PING`s to echo them is, by definition, reading.
 
 **Reuse `PeerRevocation` for End Session.** Rejected as coupling (§1): revocation is about an identity
 and the trust store; End is about a lifetime.
+
+## Amendment A1 — 3 December 2026 — retiring authority also ends the lifetime's power to create anything
+
+Phase 5B.3, STATUS §4 problem 167. Reproduced deterministically on both platforms against the unmodified
+Phase 5B.2 sources before anything changed (Android 10 of 10 regressions red; iOS 9 regressions red with 14
+failed assertions, plus a tenth found while writing this amendment). No wire change and no vector moved.
+
+**The defect.** §1's latch made a late *authentication* impossible — the authenticated-record holder refuses
+any record installed after it — but a promotion creates session-owned things before, and apart from,
+authenticating: the slot, the pairing exchange with its prompt, `PairingRequired` and deadline, the read loop,
+the keepalive, `PeerTrusted`, and (in activation) `Connected` and the clock loop; a reconnect creates a ladder.
+§1 re-proved the latch once, at the slot decision, under Android's `stateLock` — a coroutine `Mutex` that
+`beginShutdown()` (synchronous, on the manager's monitor) never takes, so the comment claiming the two could
+not interleave was false — and on iOS at `promote`'s entry, while `retireAuthority()` is `nonisolated` and runs
+concurrently with the actor. Everything after that check ran unconditionally. And the latch was a boolean that
+`startListening` reset, so a promotion begun in one listening lifetime that resumed after the next had begun
+read it as live and took the successor's slot. Observed against the unmodified sources, with each promotion
+held at a named point while End Session ran: `PeerTrusted`, `Connected`, `PairingRequired` and
+`PairingFailed(internal)` emitted after End; a pairing prompt left on screen; a keepalive started after End
+(the 5B.2 hang); Android's keepalive running a clock loop for a socket it did not serve; a reconnect ladder
+dialling twice (Android) or running a rung (iOS); `Connected` after
+`LinkLost(USER_ENDED)`; a retired promotion still authenticating, so the next lifetime's legitimate session
+was given generation 2 instead of 1; and a promotion from an ended lifetime announcing `PeerTrusted` and
+`Connected` in its successor, where on iOS the successor's own session then never authenticated.
+
+**The rule.** *Once local authority is retired, nothing may reactivate the session or create a resource owned
+by it — in that listening lifetime, or in any later one.*
+
+**The mechanism**, mirrored (`ListeningLifetime.kt` / `ListeningLifetime.swift`):
+
+1. **A lifetime is an object, not a flag.** `startListening` creates a fresh `ListeningLifetime` and never
+   revives an old one. End Session's first act is `retire()`: the first line of Android's `beginShutdown()`
+   and of iOS's `nonisolated retireAuthority()`.
+2. **Every session-owned registration runs inside `ifLive`**, which holds the same lock as `retire()`: the slot
+   decision and its writes; the post-decision resets, `PendingActivation` and the `CONNECTING` diagnostics;
+   beginning a pairing (exchange, prompt, `PairingRequired`, deadline); the read loop, the keepalive and
+   `PeerTrusted`; the whole activation (record, `Connected`, clock loop); starting a reconnect ladder (on iOS,
+   see 6) and announcing its exhaustion — on iOS in one actor turn inside the fence, mirroring Android. The
+   exhaustion fence has no dedicated regression: iOS's 120 s ladder budget is not injectable, so it is
+   covered by review only. A registration therefore either completes before `retire()` returns — and End
+   Session, which runs after it, sees and stops everything it created — or never runs.
+3. **The captured lifetime is the ownership token** (CLAUDE.md rule 21). A candidate, a dial and a ladder
+   capture the lifetime that is current when they begin and carry it to their promotion; `PendingActivation`
+   carries it to the activation. Nothing proves "the current lifetime" on another's behalf, so a stale
+   promotion proves its own, ended, lifetime and stops.
+4. **Nothing inside the fence suspends, blocks or writes.** Deriving the SAS and the initiator's `PAIR_REQUEST`
+   write happen outside it; inside are assignments, task/coroutine creation and event emission. So End Session
+   waits, at most, for an in-memory registration — measured with a test holding one open: End returned in
+   0.5–1.1 ms (Android) / 2.2–3.6 ms (iOS), each including the hold's own release. Lock order on Android is
+   `stateLock` → fence → slot/ledger monitors, and `beginShutdown` takes the manager's monitor → fence; no
+   fenced step takes the manager's monitor or `stateLock`, so there is no cycle. The iOS fence is an
+   `NSRecursiveLock`, because an activation runs inside the registration that triggers it.
+5. **The keepalive belongs to one connection** (Android `ControlKeepalive`): `startKeepalive` records its owner,
+   and `startClockSync` and every `PING` refuse a socket that is not it; `stop()` clears it. A late
+   registration for an ended connection can no longer attach a clock loop or a `PING` to the next one. iOS's
+   `sendPingAndAwait` refuses a socket that is not the active one, and **iOS `shutdown()` now joins the
+   keepalive and clock-sync tasks**, as Android's already did — 5B.1 recorded that it did not. The read loop
+   is joined on neither platform; the close ends it.
+6. **iOS's ladder start is checked inside the reconnect actor.** `beginReconnect` proves the lifetime and then
+   hops to `ReconnectController`; the manager actor is free during that hop, so `retireAuthority()` and
+   `beginShutdown`'s `cancel()` can both land before `start` does, and a cancel that runs first cancels
+   nothing. `start(admit:…)` evaluates the caller's lifetime check on the reconnect actor, as one step with the
+   `cancel()` that ends a ladder: retirement happens before that cancel, so either the ladder started first and
+   the cancel ends it, or `admit` is false and nothing starts — and a refused start cancels nothing a successor
+   started. Every rung also re-proves the lifetime before dialling. Android has no such hop: its ladder starts
+   synchronously inside the fence.
+
+   *Integration note (3 December 2026, `security/integration-main`): `origin/main` made iOS's
+   `ReconnectController` a lock-based class with a synchronous `start` (STATUS §4 problem 125), so the hop this
+   point describes no longer exists. iOS now starts the ladder inside the lifetime's fence, exactly as Android
+   does, and `start(admit:)` was not carried over; the guarantee is the same — retirement precedes
+   `beginShutdown`'s `cancel()`, so either the ladder started first and the cancel ends it, or the fence refuses
+   and nothing starts — and `PromotionShutdownRaceTests`' ladder hand-over case, held at `.reconnectStarting`,
+   proves it. The exhaustion verdict is main's `commitExhaustion(run)` check, run inside the same fence.*
+
+**Unchanged:** the wire and every vector; `SessionFsm` and `SessionGate`; ADR-031 §2 and §3; the 1 s bounded
+courtesy `BYE`; the trusted-peer store — End Session still never touches it, and a revocation racing a
+promotion still forgets the pin first; `ConnectionAdmission` and ADR-030's bounds.
+
+**Measured** (JVM / macOS, real TLS 1.3 over loopback): with a promotion held at each point and End Session run
+against it, `shutdown()` completed in 0–8 ms (Android) / 2–3 ms (iOS), nothing survived (no keepalive or
+clock loop, no held `PING` or waiter, no live generation, no prompt; on Android also no active socket), and a legitimate session
+started afterwards in a fresh lifetime authenticated normally with generation 1. Problem 158's measurements
+were re-run unchanged (STATUS §4 problem 167 has the table).
+
+**Residual, deliberately not changed:** a reconnect rung that has already passed its lifetime check when End
+Session lands may finish its TCP/TLS connect; the candidate carries the retired lifetime, so it is refused
+at promotion and closed — never promoted, nothing registered, nothing announced. And a pairing that both users confirmed in the same instant as End Session
+can still write its pin before the read loop is stopped. Both humans compared and accepted the six digits, so
+the pin is legitimate; the fence refuses the activation that would follow, and `SessionGate` maps a late
+`PairingSucceeded` to nothing outside `PAIRING` (`vectors/session-gate/`, e.g. `pairing-succeeded-in-ending`). An effect a fenced step completed before End Session — `Connected`, say —
+is not un-emitted; End Session retires that session and announces `LinkLost(USER_ENDED)` once, after it.
+
+**Alternatives considered.** *Have `beginShutdown()` take `stateLock`:* rejected — it is a suspending `Mutex`,
+and End Session's first step must not wait on whatever holds it; iOS's `retireAuthority()` cannot take actor
+isolation at all. *Latch only `ControlKeepalive`:* rejected — it would close the observed hang and leave the
+prompt, the events, the read loop, the activation and the ladder open. *Re-check the boolean before each
+step:* rejected — a check followed by an act is the race (End lands between them), and a boolean that
+`startListening` resets cannot tell a stale promotion from a live one.

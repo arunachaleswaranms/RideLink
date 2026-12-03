@@ -252,15 +252,23 @@ class ControlSessionManager(
     private var endedDeliberately = false
 
     /**
-     * Distinct from [endedDeliberately] (which also becomes true after an ordinary BYE, where
-     * this manager stays alive and should accept a future reconnect). [isShutDown] is only ever
-     * true between [shutdown] and the next [startListening], and it is what guards [promote]
-     * against a handshake/dedup resolution that was already in flight when [shutdown] was called
-     * from completing *after* teardown (this session's brief §9/§10) — no per-candidate coroutine
-     * is individually cancelled, so this is the backstop.
+     * The current listening lifetime: replaced by [startListening], retired by [beginShutdown] (STATUS §4
+     * problem 167, ADR-031 Amendment A1). A candidate, a dial and a reconnect ladder each **capture** the
+     * lifetime current when they begin and carry it to their promotion, so a promotion that resumes after a
+     * successor lifetime has begun still names the one it belongs to — the boolean this replaced was reset
+     * by [startListening], which is exactly when a stale promotion would have read it as live. Every
+     * session-owned registration runs inside [ListeningLifetime.ifLive]; see that type for the rule.
      */
     @Volatile
-    internal var isShutDown = false
+    private var lifetime = ListeningLifetime()
+
+    /**
+     * Distinct from [endedDeliberately] (which also becomes true after an ordinary BYE, where this manager
+     * stays alive and should accept a future reconnect): true from [beginShutdown] until the next
+     * [startListening]. A read of the **current** lifetime, for checks about *now*; a promotion proves the
+     * lifetime it captured instead.
+     */
+    internal val isShutDown: Boolean get() = lifetime.isRetired
 
     /**
      * The *Forget peer* action's one write path (ADR-012 Amendment A1, STATUS §4 problem 126):
@@ -270,6 +278,10 @@ class ControlSessionManager(
      */
     val trustGate: TrustRevocationGate = TrustRevocationGate(trustedPeers)
     internal val stateLock = Mutex()
+
+    /** STATUS §4 problem 167's test seam: see [LifecycleProbe]. Null in production. */
+    @Volatile
+    internal var lifecycleProbe: ((LifecycleProbe) -> Unit)? = null
 
     private val _diagnostics = MutableStateFlow(ControlDiagnostics())
     val diagnostics: StateFlow<ControlDiagnostics> = _diagnostics.asStateFlow()
@@ -404,6 +416,8 @@ class ControlSessionManager(
         val sessionId: SessionId,
         val isLocalLeader: Boolean,
         val identity: DuplicateConnectionArbiter.Key,
+        /** The listening lifetime the promotion belonged to: an activation proves it, never the current one. */
+        val lifetime: ListeningLifetime,
     )
 
     /**
@@ -520,11 +534,13 @@ class ControlSessionManager(
     /**
      * Binds the OS-selected dynamic port and starts accepting inbound candidates. This instance
      * is reused across sessions (`SessionCoordinator` constructs it once), so a fresh
-     * [startListening] after a prior [shutdown] must un-latch [isShutDown] — otherwise [promote]
-     * would keep refusing every connection this new session ever completes.
+     * [startListening] after a prior [shutdown] begins a **new** [ListeningLifetime] — otherwise [promote]
+     * would keep refusing every connection this new session ever completes — and never revives the old
+     * one, which a promotion begun in it may still be holding (STATUS §4 problem 167).
      */
     suspend fun startListening(local: LocalHandshakeIdentity): Int {
-        isShutDown = false
+        val lifetime = ListeningLifetime()
+        this.lifetime = lifetime
         authenticatedSlot.reopen()
         closingSocket = null
         closingJob = null
@@ -549,7 +565,7 @@ class ControlSessionManager(
                     // ADR-030 §1 again, one stage later: the listener bounds TLS handshakes, and this
                     // bounds the `HELLO` exchanges behind them, so a host that completes TLS quickly
                     // cannot stack unbounded 6 s `HELLO` waits instead.
-                    gate.admitInbound(socket, isShutDown) { ticket -> handleCandidate(socket, local, ticket) }
+                    gate.admitInbound(socket, lifetime.isRetired) { ticket -> handleCandidate(socket, local, lifetime, ticket) }
                 }
             }
         return bound.localPort
@@ -568,8 +584,9 @@ class ControlSessionManager(
         port: Int,
         local: LocalHandshakeIdentity,
     ) {
+        val lifetime = this.lifetime
         scope.launch {
-            if (!attemptConnection(host, port, local)) {
+            if (!attemptConnection(host, port, local, lifetime)) {
                 // A dial that never connected authenticated nothing, so there is no generation to
                 // retire — `retiredAuthGeneration` is null by construction, not by omission.
                 _events.tryEmit(ControlEvent.LinkLost(LinkLossReason.NETWORK, retiredAuthGeneration = null))
@@ -589,12 +606,13 @@ class ControlSessionManager(
         host: String,
         port: Int,
         local: LocalHandshakeIdentity,
+        lifetime: ListeningLifetime,
         requireAuthenticated: Boolean = false,
     ): Boolean {
         // A reconnect that the peer's own inbound connection has already completed needs no dial.
         if (requireAuthenticated && authenticatedConnection != null) return true
         val socket = connectOrNull(host, port) ?: return false
-        if (!gate.runTracked(socket, isShutDown) { handleCandidate(socket, local, ticket = null) }) return false
+        if (!gate.runTracked(socket, lifetime.isRetired) { handleCandidate(socket, local, lifetime, ticket = null) }) return false
         // SEC-002: a reconnect succeeds only when a session has passed the trust gate again — and
         // since ADR-030 §2 pins this lifetime to its first peer, only that peer can pass it. A socket
         // that merely occupies the slot (a stranger mid-pairing, before the fix) is not a reconnect,
@@ -619,6 +637,7 @@ class ControlSessionManager(
     private suspend fun handleCandidate(
         socket: ControlSocket,
         local: LocalHandshakeIdentity,
+        lifetime: ListeningLifetime,
         ticket: CandidateGate.Ticket?,
     ) {
         localIdentity = local
@@ -689,7 +708,7 @@ class ControlSessionManager(
                 // candidate may take part in duplicate resolution at all.
                 val pairingIdentity = activeIdentity.takeIf { activeIsPairing }
                 val admissible = gate.isExpected(candidate) && gate.permitsPairing(candidate, pairingIdentity)
-                if (admissible) resolveCandidate(candidate) else gate.refuseQuietly(socket, ERROR_CODE_UNTRUSTED_PEER)
+                if (admissible) resolveCandidate(candidate, lifetime) else gate.refuseQuietly(socket, ERROR_CODE_UNTRUSTED_PEER)
             }
             // ADR-012 Amendment A3: who asked decides what a refusal means. This phone's own dial
             // being refused is the user's attempt failing — surfaced as before, and it ends PAIRING.
@@ -707,18 +726,21 @@ class ControlSessionManager(
         }
     }
 
-    private suspend fun resolveCandidate(candidate: DuplicateConnectionArbiter.Candidate) {
+    private suspend fun resolveCandidate(
+        candidate: DuplicateConnectionArbiter.Candidate,
+        lifetime: ListeningLifetime,
+    ) {
         when (val result = arbiter.register(candidate)) {
             is DuplicateConnectionArbiter.Result.AwaitingRival -> {
                 // SEC-003: a newer candidate from the same identity displaces an older one, which is
                 // closed here rather than left open with nobody holding it.
                 result.displaced?.let { gate.closeAsDuplicate(it) }
                 delay(DuplicateConnectionArbiter.GRACE_PERIOD_MS)
-                arbiter.finalizeIfStillLone(result.candidate)?.let { promote(it) }
+                arbiter.finalizeIfStillLone(result.candidate)?.let { promote(it, lifetime) }
             }
             is DuplicateConnectionArbiter.Result.Survivor -> {
                 result.loser?.let { gate.closeAsDuplicate(it) }
-                promote(result.winner)
+                promote(result.winner, lifetime)
             }
             // Both sockets in the tie, not just this one: the rival's would otherwise be left open.
             is DuplicateConnectionArbiter.Result.TieRetry -> result.toClose.forEach { it.socket.close() }
@@ -726,65 +748,97 @@ class ControlSessionManager(
         }
     }
 
+    /**
+     * Makes [candidate] the session in [lifetime] — the listening lifetime it was accepted or dialled in, never
+     * whichever happens to be current now.
+     *
+     * STATUS §4 problem 167 (ADR-031 Amendment A1): ADR-031 §1 re-proved the End Session latch once, at the
+     * slot decision, and everything after it ran unconditionally — so a promotion that had decided could
+     * publish a pairing prompt, launch a read loop, start a keepalive and activate a session after End Session
+     * had stopped everything it could see, and a promotion begun in an ended lifetime could take its
+     * successor's slot. Now every step that creates something the session owns runs inside
+     * [ListeningLifetime.ifLive] on the captured [lifetime], which End Session's first act retires: such a
+     * step either completes before End Session, which then cancels what it created, or never runs. A retired
+     * promotion that already holds the slot simply stops: End Session took that socket over (it is closing it)
+     * the instant it read [activeSocket].
+     */
     @Suppress("ReturnCount") // one early-out per reason this candidate must not become the session
-    private suspend fun promote(candidate: DuplicateConnectionArbiter.Candidate) {
-        if (isShutDown) {
+    private suspend fun promote(
+        candidate: DuplicateConnectionArbiter.Candidate,
+        lifetime: ListeningLifetime,
+    ) {
+        if (lifetime.isRetired) {
             candidate.socket.close()
             return
         }
+        lifecycleProbe?.invoke(LifecycleProbe.PROMOTION_ENTERED)
         val identity = candidate.key
         // ADR-030 §3: decided, and the slot written, under one lock — see [CandidateGate.decide]. The pin verdict
         // the handshake read is re-proved against the store as it is now in the same critical section
         // ([CandidateGate.currentPinDecision]; ADR-012 Amendments A1, A4 and A10), so whether this candidate pairs is
-        // decided here and never from the handshake's possibly stale answer.
+        // decided here and never from the handshake's possibly stale answer. ADR-031 §1 and its Amendment A1: and
+        // only while the lifetime this candidate belongs to is live, atomically with End Session retiring it, so
+        // End Session either sees this slot (and closes it) or this decision never runs. The store is read just
+        // before the fence, not inside it: a forget may hold the store's lock across its disk write, and nothing
+        // inside the fence may wait on a lock.
         var pairingRequired = false
         val admission =
             stateLock.withLock {
-                // ADR-031 §1: re-proved under the lock `beginShutdown` cannot interleave with a decision in.
-                if (isShutDown) return@withLock null
                 val pin = gate.currentPinDecision(candidate)
-                pairingRequired = pin is PinDecision.PairingRequired
-                gate.decide(candidate, pin, activeSocket, activeIdentity, activeIsPairing).also {
-                    if (it.takesSlot) {
-                        activeSocket = candidate.socket
-                        activeIdentity = identity
-                        activeIsPairing = pairingRequired
-                        activeSessionId = candidate.outcome.sessionId
-                        endedDeliberately = false
-                        // Ends any ladder in progress, not merely its budget (STATUS §4 problem 125). This
-                        // promotion may be the peer's inbound dial, which reconnects the session without this
-                        // side's ladder ever succeeding; a bare reset() left that ladder dialling inside the live
-                        // session. Inside this lock, beside the ownership change, so a pending exhaustion is
-                        // ordered against it (the exhaustion commit in [beginReconnect]). The budget itself is
-                        // refilled by [activateAuthenticatedSession], not here: promotion is not authentication,
-                        // and a slot taken by a pairing nobody confirms must not refill the ladder (SEC-002).
-                        reconnectController.connectionPromoted(refillBudget = false)
+                lifetime.ifLive {
+                    pairingRequired = pin is PinDecision.PairingRequired
+                    gate.decide(candidate, pin, activeSocket, activeIdentity, activeIsPairing).also {
+                        if (it.takesSlot) {
+                            activeSocket = candidate.socket
+                            activeIdentity = identity
+                            activeIsPairing = pairingRequired
+                            activeSessionId = candidate.outcome.sessionId
+                            endedDeliberately = false
+                            // Ends any ladder in progress, not merely its budget (STATUS §4 problem 125). This
+                            // promotion may be the peer's inbound dial, which reconnects the session without this
+                            // side's ladder ever succeeding; a bare reset() left that ladder dialling inside the
+                            // live session. Inside this lock, beside the ownership change, so a pending exhaustion
+                            // is ordered against it (the exhaustion commit in [beginReconnect]). The budget itself
+                            // is refilled by [activateAuthenticatedSession], not here: promotion is not
+                            // authentication, and a slot taken by a pairing nobody confirms must not refill the
+                            // ladder (SEC-002).
+                            reconnectController.connectionPromoted(refillBudget = false)
+                        }
                     }
                 }
             } ?: return candidate.socket.close()
         gate.dispose(admission, candidate) { _events.tryEmit(ControlEvent.UnsolicitedHandshakeRefused(it)) }
         if (!admission.takesSlot) return
         if (admission is CandidateGate.Admission.Preempted) retirePreemptedPairing(admission.victim)
-        clock.reset()
-        authenticatedSlot.clear()
-        gate.resetBudget()
-
+        lifecycleProbe?.invoke(LifecycleProbe.PROMOTION_DECIDED)
         val isLeader = candidate.outcome.leaderPeerId == localPeerId
-        pendingActivation =
-            PendingActivation(candidate.socket, candidate.outcome.remotePeerId, candidate.outcome.sessionId, isLeader, identity)
-        _diagnostics.update {
-            it.copy(
-                transportLabel = channel.transportLabel,
-                // Deliberately CONNECTING, not CONNECTED: the socket is up and the peer is
-                // identified, but nothing has authenticated it yet. Only
-                // [activateAuthenticatedSession] may claim CONNECTED.
-                controlState = ControlState.CONNECTING,
-                remotePeerId = candidate.outcome.remotePeerId.toString(),
-                isLocalLeader = isLeader,
-                peerIdentityPrefix = candidate.outcome.peerIdentitySpkiSha256.toString(),
-                cipherSuite = candidate.socket.security?.negotiatedCipherSuite,
-            )
-        }
+        lifetime.ifLive {
+            clock.reset()
+            authenticatedSlot.clear()
+            gate.resetBudget()
+            pendingActivation =
+                PendingActivation(
+                    candidate.socket,
+                    candidate.outcome.remotePeerId,
+                    candidate.outcome.sessionId,
+                    isLeader,
+                    identity,
+                    lifetime,
+                )
+            _diagnostics.update {
+                it.copy(
+                    transportLabel = channel.transportLabel,
+                    // Deliberately CONNECTING, not CONNECTED: the socket is up and the peer is
+                    // identified, but nothing has authenticated it yet. Only
+                    // [activateAuthenticatedSession] may claim CONNECTED.
+                    controlState = ControlState.CONNECTING,
+                    remotePeerId = candidate.outcome.remotePeerId.toString(),
+                    isLocalLeader = isLeader,
+                    peerIdentityPrefix = candidate.outcome.peerIdentitySpkiSha256.toString(),
+                    cipherSuite = candidate.socket.security?.negotiatedCipherSuite,
+                )
+            }
+        } ?: return
 
         // PROTOCOL §4.5: pairing runs only on the surviving connection, so this is decided here —
         // after duplicate resolution — and never in the handshake itself. That is what guarantees
@@ -792,35 +846,59 @@ class ControlSessionManager(
         //
         // The exchange is armed *before* the read loop starts, so a PAIR_REQUEST that arrives
         // immediately cannot be dropped for want of an exchange to hand it to.
-        if (pairingRequired) {
-            beginPairing(candidate)
-            // beginPairing fails closed when the exporter is unavailable, and that closes the
-            // socket. There is nothing left to run loops over.
-            if (activeSocket !== candidate.socket) return
-        }
+        if (pairingRequired && !beginPairing(candidate, lifetime)) return
 
         // The read loop and keepalive belong to the **transport**: PROTOCOL §4.5's pairing frames
         // arrive on this same connection, and a link that dies mid-pairing still has to be
         // noticed. Everything that presumes an authenticated peer — the ARCHITECTURE §7.1 clock
         // burst — waits for the trust gate instead.
+        //
+        // Registered under `stateLock`, so a link loss or a revocation that ends this connection either does
+        // so first (and nothing is registered for it) or finds the loops below to stop; and inside the
+        // lifetime's fence, for the same guarantee against End Session, which takes no coroutine lock.
+        //
+        // ADR-012 Amendment A1 (STATUS §4 problem 126): the trusted path is re-asked once more, serialised with
+        // [TrustRevocationGate.forget], and runs to [activateAuthenticatedSession] on that same lock without
+        // suspending — so a forget is either before this re-check or after the activation. The fence is entered
+        // *inside* that lock, never the other way round, so End Session never waits on a forget. Only a forget
+        // or a replacement landing after [CandidateGate.decide] reaches the refusal, and it fails closed
+        // (ADR-012 Amendment A10): a pairing is begun only where the admission decision chose one — and only
+        // for a connection that is still this live lifetime's session, so End Session is never followed by a
+        // `PairingFailed` (STATUS §4 problem 167).
+        val refusal =
+            stateLock.withLock {
+                if (pairingRequired) {
+                    lifetime.ifLive { registerTransport(candidate) }
+                    return@withLock null
+                }
+                val decision =
+                    trustGate.admit(candidate.outcome) {
+                        lifetime.ifLive {
+                            if (registerTransport(candidate)) {
+                                _events.tryEmit(ControlEvent.PeerTrusted(candidate.outcome.remotePeerId))
+                                activateAuthenticatedSession()
+                            }
+                        }
+                    }
+                when {
+                    decision == PinDecision.Trusted || lifetime.isRetired || activeSocket !== candidate.socket -> null
+                    else -> (decision as? PinDecision.Refused)?.code ?: ERROR_CODE_UNTRUSTED_PEER
+                }
+            }
+        refusal?.let { failPairing(candidate.socket, it) }
+    }
+
+    /**
+     * The read loop and keepalive for [candidate]'s connection, run inside the promotion's fence. False, and
+     * nothing registered, when the connection is no longer the session: beginPairing failed closed (which
+     * closes the socket), or a link loss or a revocation ended it since the decision.
+     */
+    private fun registerTransport(candidate: DuplicateConnectionArbiter.Candidate): Boolean {
+        if (activeSocket !== candidate.socket) return false
+        lifecycleProbe?.invoke(LifecycleProbe.PROMOTION_REGISTERING)
         readLoopJob = scope.launch { readLoop(candidate.socket, candidate.outcome.sessionId) }
         keepalive.startKeepalive(candidate.socket)
-
-        if (!pairingRequired) {
-            // ADR-012 Amendment A1 (STATUS §4 problem 126): the trusted path is re-asked once more, serialised with
-            // [TrustRevocationGate.forget], and runs to [activateAuthenticatedSession] on that same lock without
-            // suspending — so a forget is either before this re-check or after the activation. Only a forget or a
-            // replacement landing after [CandidateGate.decide] reaches the failure branch, and it fails closed
-            // (ADR-012 Amendment A10): a pairing is begun only where the admission decision chose one.
-            val decision =
-                trustGate.admit(candidate.outcome) {
-                    _events.tryEmit(ControlEvent.PeerTrusted(candidate.outcome.remotePeerId))
-                    activateAuthenticatedSession()
-                }
-            if (decision != PinDecision.Trusted) {
-                failPairing(candidate.socket, (decision as? PinDecision.Refused)?.code ?: ERROR_CODE_UNTRUSTED_PEER)
-            }
-        }
+        return true
     }
 
     /**
@@ -854,6 +932,14 @@ class ControlSessionManager(
     @Suppress("ReturnCount") // one early-out per reason this activation must not authenticate anything
     private fun activateAuthenticatedSession() {
         val pending = pendingActivation ?: return
+        // STATUS §4 problem 167: the whole activation — the record, `Connected` and the clock loop — runs inside
+        // the fence of the lifetime the promotion belonged to, so End Session either retires the session this
+        // creates (announcing it once, after `Connected`) or this never runs. Re-entrant when [promote] calls it.
+        pending.lifetime.ifLive { activate(pending) }
+    }
+
+    @Suppress("ReturnCount") // one early-out per reason this activation must not authenticate anything
+    private fun activate(pending: PendingActivation) {
         if (activeSocket !== pending.socket) return
         pendingActivation = null
         // ADR-023 §3: a fresh, strictly-increasing generation per activation — including a
@@ -866,6 +952,7 @@ class ControlSessionManager(
         // and never after End Session has latched the lifetime — an activation that loses that race
         // emits nothing, and the shutdown already under way closes its socket.
         if (!authenticatedSlot.install(AuthenticatedConnection(pending.socket, authenticationGeneration))) return
+        lifecycleProbe?.invoke(LifecycleProbe.ACTIVATION_INSTALLED)
         // ADR-030 §2: the first peer to pass the trust gate owns this listening lifetime, and only a
         // real authentication refills the reconnect budget (SEC-002).
         gate.pin(pending.identity)
@@ -905,8 +992,16 @@ class ControlSessionManager(
      * Starts PROTOCOL §4.5 pairing on the surviving connection. The six digits come from the TLS
      * exporter for **this** handshake (§4.5.1), which is what makes the comparison a real
      * channel-binding check rather than decoration.
+     *
+     * @return whether the pairing is under way on [candidate]'s connection — false when it failed closed (the
+     *   socket is then closed) or [lifetime] had already ended (STATUS §4 problem 167: no prompt, no
+     *   `PairingRequired` and no deadline for a lifetime End Session retired; End Session is closing the socket).
      */
-    private suspend fun beginPairing(candidate: DuplicateConnectionArbiter.Candidate) {
+    @Suppress("ReturnCount") // one early-out per reason the pairing is not under way: retired, failed closed, or ended
+    private suspend fun beginPairing(
+        candidate: DuplicateConnectionArbiter.Candidate,
+        lifetime: ListeningLifetime,
+    ): Boolean {
         val socket = candidate.socket
         val exchange =
             PairingExchange(
@@ -916,21 +1011,30 @@ class ControlSessionManager(
                 trustedPeers = trustedPeers,
                 nowEpochSeconds = nowEpochSeconds,
             )
-        pairing = exchange
-        when (val step = exchange.begin(socket.security?.deriveSas6())) {
-            is PairingExchange.Step.Failed -> failPairing(socket, step.code)
-            else -> {
-                _pairingPrompt.value =
-                    PairingPrompt(
-                        sas6 = requireNotNull(exchange.sas6),
-                        remotePeerId = candidate.outcome.remotePeerId,
-                        peerDisplayName = exchange.peerDisplayName,
-                    )
-                _events.tryEmit(ControlEvent.PairingRequired(candidate.outcome.remotePeerId))
-                armPairingDeadline(socket, exchange)
-                if (socket.isInitiator) sendPairRequest(socket)
-            }
+        val sas6 = socket.security?.deriveSas6()
+        val step =
+            lifetime.ifLive {
+                pairing = exchange
+                exchange.begin(sas6).also { step ->
+                    if (step !is PairingExchange.Step.Failed) {
+                        _pairingPrompt.value =
+                            PairingPrompt(
+                                sas6 = requireNotNull(exchange.sas6),
+                                remotePeerId = candidate.outcome.remotePeerId,
+                                peerDisplayName = exchange.peerDisplayName,
+                            )
+                        _events.tryEmit(ControlEvent.PairingRequired(candidate.outcome.remotePeerId))
+                        armPairingDeadline(socket, exchange)
+                    }
+                }
+            } ?: return false
+        if (step is PairingExchange.Step.Failed) {
+            failPairing(socket, step.code)
+            return false
         }
+        // The one write, outside the fence: End Session never waits on the network.
+        if (socket.isInitiator) sendPairRequest(socket)
+        return activeSocket === socket
     }
 
     /**
@@ -1385,38 +1489,46 @@ class ControlSessionManager(
         host: String,
         port: Int,
     ) {
-        // ADR-031 §1: an ended session is never reactivated by a ladder started after its end.
-        if (isShutDown) return
-        _diagnostics.update { it.copy(controlState = ControlState.RECONNECTING) }
-        reconnectController.start(
-            onAttempt = {
-                // Published per attempt: publishing once, at ladder start, left the card one ladder
-                // behind (STATUS §4 problem 125).
-                _diagnostics.update { it.copy(reconnectCount = reconnectController.reconnectCount) }
-                attemptConnection(host, port, local, requireAuthenticated = true)
-            },
-            onExhausted = { run ->
-                // Acts on the ladder's decision only if it still describes this manager (problem 125,
-                // review round 2). The ladder decides on its own coroutine and this runs after; an
-                // inbound promotion can land between the two, and a stale DISCONNECTED plus
-                // ReconnectBudgetExhausted would then fall on the promoted session (an FSM still in
-                // RECONNECTING would take the exhaustion and strand a valid successor). So the effects
-                // commit only under [stateLock] — where [promote] takes ownership of a connection and
-                // ends the ladder's run — and only while no connection is active, the manager is not
-                // shut down, and `run` still owns the budget ([ReconnectController.commitExhaustion],
-                // checked and ended at once). Either the exhaustion commits first, and a later
-                // promotion is an ordinary fresh connection, or the promotion ended the run first, and
-                // this does nothing.
-                reconnectSeams.exhaustionHook()
-                stateLock.withLock {
-                    if (!isShutDown && activeSocket == null && reconnectController.commitExhaustion(run)) {
-                        _diagnostics.update { it.copy(controlState = ControlState.DISCONNECTED) }
-                        _events.tryEmit(ControlEvent.ReconnectBudgetExhausted)
+        // ADR-031 §1: an ended session is never reactivated by a ladder started after its end. Amendment A1
+        // (STATUS §4 problem 167): and a ladder started *as* it ends is either visible to End Session, which
+        // cancels it, or never started — the fence makes the check and the start one step. Each attempt carries
+        // this lifetime to its promotion, and the budget's verdict is announced only while it is live.
+        val lifetime = this.lifetime
+        lifetime.ifLive {
+            lifecycleProbe?.invoke(LifecycleProbe.RECONNECT_ADMITTED)
+            _diagnostics.update { it.copy(controlState = ControlState.RECONNECTING) }
+            reconnectController.start(
+                onAttempt = {
+                    // Published per attempt: publishing once, at ladder start, left the card one ladder
+                    // behind (STATUS §4 problem 125).
+                    _diagnostics.update { it.copy(reconnectCount = reconnectController.reconnectCount) }
+                    attemptConnection(host, port, local, lifetime, requireAuthenticated = true)
+                },
+                onExhausted = { run ->
+                    // Acts on the ladder's decision only if it still describes this manager (problem 125,
+                    // review round 2). The ladder decides on its own coroutine and this runs after; an
+                    // inbound promotion can land between the two, and a stale DISCONNECTED plus
+                    // ReconnectBudgetExhausted would then fall on the promoted session (an FSM still in
+                    // RECONNECTING would take the exhaustion and strand a valid successor). So the effects
+                    // commit only under [stateLock] — where [promote] takes ownership of a connection and
+                    // ends the ladder's run — and only while no connection is active, the lifetime this
+                    // ladder began in is live, and `run` still owns the budget
+                    // ([ReconnectController.commitExhaustion], checked and ended at once). Either the
+                    // exhaustion commits first, and a later promotion is an ordinary fresh connection, or the
+                    // promotion ended the run first, and this does nothing.
+                    reconnectSeams.exhaustionHook()
+                    stateLock.withLock {
+                        lifetime.ifLive {
+                            if (activeSocket == null && reconnectController.commitExhaustion(run)) {
+                                _diagnostics.update { it.copy(controlState = ControlState.DISCONNECTED) }
+                                _events.tryEmit(ControlEvent.ReconnectBudgetExhausted)
+                            }
+                        }
                     }
-                }
-            },
-        )
-        _diagnostics.update { it.copy(reconnectCount = reconnectController.reconnectCount) }
+                },
+            )
+            _diagnostics.update { it.copy(reconnectCount = reconnectController.reconnectCount) }
+        }
     }
 
     /**
@@ -1459,8 +1571,9 @@ class ControlSessionManager(
      */
     @Synchronized
     fun beginShutdown(reason: String = BYE_REASON_SHUTDOWN): Long? {
-        val firstCall = !isShutDown
-        isShutDown = true
+        // First, and under the lifetime's fence (ADR-031 Amendment A1): a registration still inside it finishes
+        // before this returns, so everything below sees — and stops — what it created; none can start after.
+        val firstCall = lifetime.retire()
         endedDeliberately = true
         reconnectController.cancel()
         val retired = authenticatedSlot.retireAndLatch()

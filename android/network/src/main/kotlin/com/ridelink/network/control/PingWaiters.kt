@@ -38,14 +38,28 @@ internal class PingWaiters {
      * timeout (`BlockingWriteSemanticsTest`), so a caller that must decide on time — the keepalive —
      * does not wait for this to return before deciding.
      */
-    @Suppress("TooGenericExceptionCaught")
     suspend fun awaitRoundTrip(
         t1: Long,
         timeoutMs: Long,
         write: suspend () -> Unit,
+    ): ClockSync.Sample = awaitRegistered(t1, register(t1), timeoutMs, write)
+
+    /**
+     * The first half of [awaitRoundTrip], for a caller that must register the waiter inside its own critical
+     * section: [ControlKeepalive] issues `t1`, proves the connection is still the one it serves and registers
+     * here under one monitor, so a boundary's [failAll] can never run between the proof and the registration
+     * and miss the waiter (STATUS §4 problem 167). Nothing suspends here.
+     */
+    fun register(t1: Long): CompletableDeferred<ClockSync.Sample> = CompletableDeferred<ClockSync.Sample>().also { pending[t1] = it }
+
+    /** The second half of [awaitRoundTrip]: [deferred] must be the one [register] returned for [t1]. */
+    @Suppress("TooGenericExceptionCaught")
+    suspend fun awaitRegistered(
+        t1: Long,
+        deferred: CompletableDeferred<ClockSync.Sample>,
+        timeoutMs: Long,
+        write: suspend () -> Unit,
     ): ClockSync.Sample {
-        val deferred = CompletableDeferred<ClockSync.Sample>()
-        pending[t1] = deferred
         try {
             return withTimeout(timeoutMs) {
                 write()
