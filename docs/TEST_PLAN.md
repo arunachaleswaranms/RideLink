@@ -1,5 +1,184 @@
 # RideLink — Test Plan
 
+## Security integration additions — *Forget peer* reconciled (3 December 2026) — ADR-012 Amendment A10
+
+The security remediation (SEC-001 to SEC-012) and `origin/main`'s problem 126 both built *Forget peer*. The
+product decisions (ADR-012 Amendment A10): Forget is offered **only in `IDLE`** (main), and its outcome is
+**memory first** (security). Software only; no wire change and no vector moved. Changed or new regressions:
+
+| Test | Platform / layer | What it proves now |
+|---|---|---|
+| `SessionCoordinatorForgetPeerTest` (persistence case rewritten) | `:app`, real `SessionCoordinator` | A forget whose write fails returns `NOT_PERSISTED`; the phone is untrusted at once and leaves the list; another phone's record is untouched; a retry returns `FORGOTTEN`, then `NOT_STORED`. (Was: `FAILED`, phone still trusted and listed.) The pairing case writes the pin where PROTOCOL §4.5's exchange does, because the coordinator only `touch`es |
+| `FileTrustedPeerStoreForgetTests` (failure case rewritten) | `RideLinkPlatform` | The same contract at the iOS file store: `.notPersisted`, gone from memory, still on disk, and a retry `.forgotten`. (Was: throws, still trusted) |
+| `ForgetPeerTrustGateTest` / `ForgetPeerTrustGateTests` case (d) | `:network` / `RideLinkPlatform`, real TLS 1.3 | A pin replaced while the handshake was in flight is refused `pin_mismatch` as `UnsolicitedHandshakeRefused` on the phone that was dialled (ADR-012 A3), with no `PairingRequired` and no `PairingFailed`. (Was: `PairingFailed(pin_mismatch)`) |
+| `ForgetPeerSessionRaceTests` case (h) | `RideLinkPlatform`, real TLS 1.3 | The `pin_mismatch` recovery awaits `.unsolicitedHandshakeRefused(pin_mismatch)` on the dialled phone; the rest is unchanged. A refused fence write is `nil`, an admitted one `.forgotten` |
+| `ReconnectPolicyTest` / `ReconnectPolicyTests` (one new case each; the problem 125 cases pass `refillBudget = true`) | `:network` / `RideLinkPlatform` | A promotion that does not refill ends the run and leaves the spent budget, which `reset()` refills; a non-refilling promotion still ends a parked run with no attempt and no exhaustion |
+| `UiLabelsTest` / `UiPresentationTests` | `:app` / `RideLinkPlatform` | `NOT_PERSISTED` is never worded as done, says the phone may return after a restart and offers *Try again*; `NOT_STORED` says it was already forgotten |
+| `PeerRevocationTest` / `PeerRevocationTests` | `:network` / `RideLinkPlatform` | Kept unchanged: the control plane's revocation still ends what a forgotten identity holds. It has no production caller since A10 (Forget is `IDLE`-only) |
+
+**Superseded manual steps.** Phase 3C's manual steps 1 (*Forget while connected*) and 2 (*Forget during a
+transfer*) below can no longer be performed: *Forget* is disabled outside `IDLE`. Their replacement is the
+problem 126 procedure further down (end the session first, then forget on both phones), plus one check: with
+a session connected, *Forget* is disabled and says why.
+
+## Phase 3C security additions — peer revocation, untrusted display names, resource limits (29 November 2026)
+
+SEC-007 (ADR-012 Amendment A4), SEC-009 (ADR-012 Amendment A5), SEC-012 (ADR-013 Amendment A1, ADR-023
+Amendment A8). Android class / iOS class. **Every regression was checked for teeth** by restoring the
+pre-change behaviour at each fix point (a scripted mutation of the production sources, restored
+byte-identically afterwards) and rerunning: the last column is what went red.
+
+| Finding | Test | Proves | Detected the weakness |
+|---|---|---|---|
+| 009 | `display-name/` vectors (60 rows) — `DisplayNameVectorTest` / `DisplayNameVectorTests` | ASCII and international names, emoji ZWJ sequences, ZWNJ/ZWJ, combining marks and private use unchanged; empty and whitespace-only; line breaks, tabs, NEL/LS/PS and space separators to one space; C0/C1/DEL removed; every bidi control removed (RLO/LRO/RLE/LRE/PDF/LRI/RLI/FSI/PDI/LRM/RLM/ALM, incl. a reversed-digits spoof); zero-width, BOM, soft hyphen, invisible operators, Hangul fillers, interlinear annotation, tag characters, U+FFFE/FFFF removed; NFC; 64/65 ASCII, 64/65 astral, truncation drops a dangling space/ZWJ; idempotent. Compared scalar by scalar. Android also: an unpaired surrogate is removed | the rule is the vector set — an identity `sanitize` fails most rows |
+| 009 | `PairingExchangeTest` / `PairingExchangeTests` (1 new each) | a hostile `PAIR_REQUEST.display_name` (line break, RLO around digits, 500 characters) reaches the prompt and the stored record sanitised and bounded, and the pin is the certificate's | sanitisation removed from `PairingExchange`: red on both (the unsanitised RLO text in the failure message) |
+| 009 | `TrustedPeerPersistenceTest` / `TrustedPeerRevocationStoreTests` (2 each) | a name stored before SEC-009 is shown sanitised; a name is sanitised before it is written | — |
+| 007 | `PeerRevocationTest` / `PeerRevocationTests` (6 each, real TLS 1.3) | forgetting the connected phone ends its session on both phones as a deliberate `BYE` naming the retired generation, leaves no live generation (bulk tokens die), and the phone cannot authenticate again in that lifetime or a fresh one while another phone stays paired; forgetting the last phone restores first meeting and re-pairing needs both users and the six digits; a phone forgotten on one side only is offered six digits, never a silent connect, and nothing is written; a pin forgotten between `HELLO` and promotion cannot take the slot; forgetting the owner of a reconnecting session is reported (`OWNS_LIFETIME`) and its reconnect is refused; forgetting a phone that owns nothing changes nothing | revocation a no-op: 3 red (Android), 3 red (iOS); promotion re-check removed: 1 red each |
+| 007 | `TrustedPeerPersistenceTest` / `TrustedPeerRevocationStoreTests` (6 each) | one forgotten and others kept across a restart; the last forgotten leaves an empty store; a forget whose write fails (read-only directory) reports `NOT_PERSISTED`, is untrusted in-process, honestly still on disk, and a retry succeeds; `touch` never re-creates a forgotten record or changes a pin; recovery after forget re-pins a new key | memory revocation after the write (pre-change order): red on both |
+| 007 | `SessionCoordinatorSecurityAlertTest` (Android, 3 new) | the outcome reaches the caller; Paired phones updates; forgetting the last phone clears `hasTrustedPeer`; a `PairingSucceeded` consumed after the forget does not bring the pin back | refresh via `remember` (pre-change): red |
+| 007 | `DeviceLocalDirectoryTests` (iOS, unchanged) | SEC-006's backup exclusion: a forget while the exclusion fails stays durable and adds nothing | — (still green) |
+| 012 | `manifest-paging-errors/` vectors (14 new, 35 rows) | announced totals enforced as pages arrive (entries, removals, pages incl. empty pages); an empty manifest has no pages; 50 000 items admitted, 50 001 refused at `BEGIN`; staged bytes bounded and counted in UTF-8 bytes, each limit admitted exactly at its value; retry after an abort commits | incremental checks and limits removed: 8 failures (iOS), red (Android) |
+| 012 | `transfer-admission/` vectors (25 rows) | admission in order (range, manifest present, size match, storage readable, size + 256 MiB); the byte budget admits exactly `size_bytes` and counts a refusal as nothing | — (the rule is the vector set) |
+| 012 | `SharedLibraryResourceLimitsTest` (Android, 12) | a matching offer downloads and verifies; an offer larger than its manifest entry, one that does not fit with the reserve, and unreadable free space all refuse with no bulk connection and no `.part`, and release the provider; more bytes than declared end the transfer before they reach disk and the `.part` is deleted; storage that cannot open the `.part` fails the download without wedging the queue; a revocation mid-transfer closes the bulk transport and fails the download; a 5 000-track library synchronises; an over-limit announcement leaves the previous catalogue; pages past the announced count never commit; an incomplete synchronisation expires and a late `END` cannot commit it, while one that keeps sending inside the deadline does | admission bypassed: 3 red; budget bypassed: 1 red; deadline never armed: 1 red |
+| 012 | `TransferByteBudgetTests` (iOS, 3, real TLS) | exactly the declared bytes are accepted; a chunk past `size_bytes` is refused before the writer sees it (`.protocolError`); a failed write ends `fetch` at once (`.ioError`) with nothing after it handed on | budget removed: red; write failure swallowed (pre-change): red |
+
+**Not automated, recorded honestly:** the iOS `SessionCoordinator`, `SharedLibraryCoordinator` and the two
+new views are in the app target, which has no unit-test bundle; their decisions are the tested pure and
+`RideLinkPlatform` types, wired as Android's tested coordinators are. The coordinator's `endSession()` for a
+reconnecting owner is covered by the existing FSM rows, not a dedicated test.
+
+**MANUAL REQUIRED (no iPhone — DEFERRED, HARDWARE NOT AVAILABLE for the pair; the Android rows can run on
+the OnePlus against a second Android phone).** Record results in `docs/test-results/`.
+
+1. *(Superseded by ADR-012 A10 — see the integration section at the top.)* **Forget while connected.** A and B connected. On A: Paired phones → Forget B → confirm. Expect A's
+   session to end (both phones leave Connected; no reconnect), "Phone forgotten.", and B absent from the
+   list. Start discovery on both: no silent connect. If A has another paired phone, B is refused; if not,
+   both show six digits.
+2. *(Superseded by ADR-012 A10.)* **Forget during a transfer.** Start a large download from B on A, then forget B on A mid-transfer:
+   the download fails, no file appears in A's cache, and no partial remains after a restart.
+3. **Persistence across restart.** Forget B, force-stop A, relaunch: B is still absent and does not
+   connect silently.
+4. **Re-pair after reinstall.** Reinstall RideLink on B; on A the reconnect shows **Security warning**
+   (`pin_mismatch`). Forget B on A (and A on B, if B still lists it), pair again comparing six digits;
+   expect a silent reconnect afterwards.
+5. **Display names.** Rename B's device (Android: Settings → About → device name; iOS: General → About →
+   Name) to a name with an emoji, a non-Latin script and 80 characters; pair; expect the pairing card to
+   show "Name reported by the other phone: …" on one line, truncated with "…", and Paired phones to show
+   the same name. (Control and bidi characters cannot be typed into a device name; those are covered by the
+   vectors.)
+6. **Low storage.** Fill A's storage to under 256 MiB plus the size of a track on B; request it: expect
+   "failed" with no `.part` left, and the provider to stop waiting at once. Free space; retry succeeds.
+7. **Large library.** With a 5 000-track library on B, connect and open the other phone's music on A:
+   all 5 000 appear.
+
+## Phase 3B security policy additions — explicit pairing mode, unsolicited refusals (29 November 2026)
+
+ADR-030 Amendment A2, ADR-012 Amendment A3, ADR-019 Amendment A3. Real TLS 1.3 between real identities
+throughout; Android class / iOS class. Each production rule was checked for teeth by mutating it and
+rerunning (see the last column).
+
+| Decision | Test | Proves | Mutation check |
+|---|---|---|---|
+| 1, 2 | `connection-admission/` vectors, now 37 rows (`pairing_permission` 4, `pairing_mode_window` 6, `security_alerts` 8) | `PairingPermission`, `PairingModeWindow` and `SecurityAlertGate` agree with an independent Python transcription on both platforms | — |
+| 1 | `session-gate/` vectors, now 130 rows | `UnsolicitedHandshakeRefused` implies no transition in any of the ten statuses; `HandshakeRefused` (own dial) unchanged | — |
+| 2 | `ExplicitPairingModeTest` / `ExplicitPairingModeTests` (13 each) | an unknown phone is refused `untrusted_peer` while a trusted peer is stored, with no event, no prompt and the refusal counted; the trusted peer still connects and reconnects silently with pairing mode never opened; this phone's own dial to an unknown phone surfaces `untrusted_peer`; with nothing stored a first meeting pairs as before; pairing mode admits one new phone, closes on success, and the old pin is unchanged beside the new one; it expires by itself; Cancel closes it; restarting discovery never leaves it open; it cannot be opened with no listener or over an authenticated lifetime; a rejected pairing closes it and persists nothing; a stranger walking away mid-pairing spends it; a known `peer_id` with a different key is `pin_mismatch` in pairing mode too, the pin is untouched and the mode is not spent | `permitsPairing` always true: 7 red on each platform. Not spending the mode on a dropped link: 1 red (Android) |
+| 1 | same classes (2 each) | an inbound malformed `HELLO` while this phone's own dial is in flight leaves the FSM in `PAIRING` and the real first meeting completes; an impostor's `pin_mismatch` during a reconnect leaves `RECONNECTING` alone, is reported with its code, and the real peer reconnects | inbound refusals back on the solicited path: 6 red (Android), 5 red (iOS), counting the two re-based tests below |
+| 1 | `SessionCoordinatorSecurityAlertTest` (Android, 4; iOS has no app test bundle — its coordinator only wires the shared gate) | through the real coordinator: unsolicited refusals never move `PAIRING` and alert once per discovery session; a stranger's refusals never hide a `pin_mismatch`; nothing lesser (unsolicited, own dial, failed pairing) displaces one; this phone's own refused dial is shown and still ends `PAIRING` | — |
+| re-based | `UnsolicitedPairingTest` / `UnsolicitedPairingTests` — the preemption test and both ADR-030 Amendment A1 tests | unchanged assertions; phone A already trusted a peer and then met a new one, which now needs pairing mode, so A opens it first; the A1 tests additionally require the refusal to be reported as unsolicited | — |
+| SEC-005 | `tools/crossplatform/run.sh` — now includes a transfer | a real `TRANSFER_REQUEST` (Swift → Kotlin), `TRANSFER_OFFER` (Kotlin → Swift) and `TRANSFER_RESULT`; 200 000 bytes served by Kotlin's `BulkTransportManager` and fetched by Swift's `TransferManager` over a second SPKI-pinned TLS connection, SHA-256 equal on both sides, after a non-TLS connection and a TLS client with the wrong identity reached the bulk port first; the provider refused the wrong identity and kept waiting | `serve` ending on its first refused connection (pre-SEC-005): gate FAILED — `serve=NOT_AUTHORIZED`, `fetch=connectionLost`, 0 bytes |
+
+**MANUAL REQUIRED (no iPhone — DEFERRED, HARDWARE NOT AVAILABLE for the pair; the Android-only rows can
+run on the OnePlus against a second Android phone or an emulator on a routable network).** Record
+measurements in `docs/test-results/`.
+
+1. **Silent trusted reconnect, no pairing mode.** Two phones already paired: Start on both; confirm
+   they reach Connected with no code and no "Pair a new phone" interaction; toggle Wi-Fi on one and
+   confirm a silent reconnect.
+2. **A stranger is refused by default.** With phone A paired to B, start discovery on A and on a third
+   phone C that is not paired with anyone. Confirm A shows "Only your paired phone can connect.", shows
+   **no** six-digit code, and C shows "Connection refused" with the not-paired explanation. A must stay
+   in Searching (or connect to B if B is on).
+3. **Pairing a new phone.** With B switched off, tap **Pair a new phone** on A; confirm "Pairing mode is
+   on". Confirm both A and C show the same six digits; confirm on both; reach Connected. Confirm the
+   pairing-mode card is gone, and that B — switched back on, with a new discovery session — still
+   connects silently to A (A now trusts both).
+4. **Expiry and Cancel.** Tap Pair a new phone and wait 2 minutes with nothing pairing: the card returns
+   to "Only your paired phone can connect." Tap it again and press Cancel: same. In both cases C is then
+   refused again.
+5. **A rejected pairing spends pairing mode.** Open pairing mode, let C reach the code, tap They differ
+   on A; confirm nothing is stored and pairing mode is closed.
+6. **Restarting discovery never opens pairing mode.** Open pairing mode, Stop Discovery, Start again:
+   the card shows the closed state.
+7. **Unsolicited refusals.** RideLink's TLS is mutual, so the laptop needs a throwaway client
+   certificate to get past TLS to `HELLO`: `openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256
+   -nodes -keyout probe.key -out probe.crt -days 1 -subj /CN=probe`. With A searching (and again while A
+   is reconnecting), from a laptop on the same Wi-Fi run
+   `printf '\x00\x00\x00\x10this is not json' | openssl s_client -quiet -tls1_3 -cert probe.crt -key probe.key -connect <A>:<port>`
+   several times (the port is A's advertised `_ridelink._tcp` port, e.g. from `dns-sd -L`). Confirm A
+   stays in its state, shows at most one "Connection refused" card for the whole discovery session, and
+   that a later real pairing or reconnect still completes. Delete `probe.key` afterwards.
+8. **A trusted-identity mismatch is never hidden.** Reinstall the app on B so its key changes while its
+   stored `peer_id` on A does not (or use a test build that presents A's stored `peer_id` with a fresh
+   key). Confirm A shows **Security warning** (`pin_mismatch`), that a stranger's refused handshake
+   afterwards does not replace it, and that it remains until dismissed.
+
+## Security remediation additions — SEC-002, SEC-003, SEC-004, SEC-005 (29 November 2026)
+
+ADR-030. Every regression below was written first and run against the sources as they stood before
+the fix (the Phase 3A working tree); each failed there for the reason it names (STATUS §4 problems
+142–145). Real TLS 1.3 between real identities throughout; the hostile host dials from `::1` and the
+real peer from `127.0.0.1`, which are different remote addresses to the listener — the distinction
+the per-address bounds rest on. Android class / iOS class:
+
+| Finding | Test | Proves |
+|---|---|---|
+| all | `connection-admission/` vectors, 19 rows plus the constants (`ConnectionAdmissionVectorTest` / `ConnectionAdmissionVectorTests`) | the pairing rate limit (3 per sliding 60 s per address; refusal not recorded; eviction), the 8/2 admission bound and the 16-frame budget, identically on both platforms, plus every ADR-030 constant |
+| SEC-004 | `HandshakeAvailabilityTest` / `HandshakeAvailabilityTests` (4 each) | a TLS slow loris (Android) / stalled handshakes (iOS) no longer stop the real peer being served; the whole handshake has a deadline, so a host trickling a byte every 200 ms is cut off; one address gets two pending handshakes and a third is closed at once while the real peer is still served; `shutdown()` closes connections still mid-handshake |
+| SEC-002 | `UnsolicitedPairingTest` / `UnsolicitedPairingTests` (10 each) | a stranger holding a pairing prompt and answering every `PING` cannot lock the trusted peer out (the trusted peer takes the slot, the prompt clears, the stranger is closed); a stranger cannot start pairing while the authenticated peer is reconnecting (refused `untrusted_peer`, no prompt) and the real reconnect still works; dialling a stranger is never a successful reconnect (the ladder keeps going); a fourth pairing attempt inside a minute is answered `pairing_rate_limited`; an unanswered pairing expires; a flood of malformed and authenticated-only frames ends an unauthenticated connection with `malformed_frame`. **Added by the acceptance review (ADR-030 Amendment A1):** a malformed `HELLO`, and a `HELLO` wearing a stored peer's `peer_id` with the wrong key, arriving while a first meeting's six digits are on screen raise no `HandshakeRefused`, leave the FSM in `PAIRING`, are counted, and the pairing still reaches `CONNECTED` on both phones (both red first on both platforms); after an expiry, restarting discovery pairs a real first meeting normally; an abandoned pairing's deadline never cuts the next pairing short (red on both platforms with the re-arm cancel and the exchange guard removed) |
+| SEC-003 | `ConnectionArbitrationTest` / `ConnectionArbitrationTests` (3 each) | two inbound connections from one peer inside the grace period: exactly one survives and the other is closed (before: one was leaked); a stranger arriving in the trusted peer's grace period is never resolved against it; `shutdown()` closes a socket still in its `HELLO` exchange |
+| SEC-003 | `DuplicateConnectionArbiterTest` / `DuplicateConnectionArbiterTests` (6 / 5) | the arbiter's table: different identities never compared, the same `peer_id` with a different SPKI is a different identity, displacement hands the older candidate back, a tie closes both sockets, the bound on held identities |
+| SEC-005 | `BulkTransferInterruptionTest` / `BulkTransferInterruptionTests` (5 each) | a non-TLS connection, a connection with somebody else's certificate, a wrong token from the right peer and a connection that never presents its token each fail on their own while the authorised transfer still completes; the real token stays single-use; `serve` still ends at its deadline when only bad connections arrive |
+| re-based | `RetiredConnectionPairingTest` / `RetiredConnectionPairingTests` | unchanged assertions; the retired predecessor is now an interrupted first meeting, because ADR-030 §2 refuses the old setup's stranger outright. Removing ADR-025 §4's binding still turns 3 of 4 red |
+| updated | `BulkTransportManagerTest` / `TransferManagerTests` (2 each) | wrong token and client-side wrong SPKI: unchanged outcomes, with a short accept deadline because `serve` no longer ends on the first refused connection |
+
+Existing first-time pairing, matching six digits, trusted reconnect and simultaneous-connection suites
+(`PairingSessionIntegrationTest[s]`, `PairingExchangeTest[s]`, `DuplicateConnectionResolutionTest[s]`,
+`PingRaceAndReconnectTest[s]`, `ReconnectResyncStressTests`, `TeardownTest[s]`) run unchanged, and
+`tools/crossplatform/run.sh` is the Android ↔ iOS pairing, six-digit and trusted-reconnect gate.
+
+**MANUAL REQUIRED (no iPhone; one Android phone — DEFERRED, HARDWARE NOT AVAILABLE for the pair).**
+On the two phones on one Wi-Fi, with a laptop on the same network as the hostile host: (1) first
+meeting — Start on both, confirm both screens show the same six digits, confirm on both, reach
+CONNECTED; (2) leave a pairing prompt unanswered for 2 minutes and confirm it clears on both phones
+with "connection refused" and nothing is stored; (3) with the pair CONNECTED, toggle Wi-Fi on one phone
+and confirm a silent reconnect; (4) during that reconnect, from the laptop run
+`openssl s_client -connect <phone>:<port>` five times and a raw `nc <phone> <port>` held open, and
+confirm the reconnect still completes and no pairing prompt appears; (5) start a library transfer and,
+while it is in flight, `nc` to the bulk port from the laptop, and confirm the transfer completes and
+verifies. Record what was measured in `docs/test-results/`.
+
+## Security remediation additions — SEC-001, SEC-006, SEC-011 (26 November 2026)
+
+Each regression below was run against the unmodified `4104e81` sources first and failed there; the
+defence-removed checks are recorded in STATUS §4 problems 139–141.
+
+| Finding | Test | Proves |
+|---|---|---|
+| SEC-001 | `envelope/` vectors, 14 new rows (`EnvelopeCodecVectorTest` / `EnvelopeCodecVectorTests`) | `MAX_JSON_NESTING_DEPTH` = 16 is inclusive for arrays, objects and an unknown envelope field; one past it is `malformed_frame`; brackets inside strings and an escaped backslash before a closing quote are counted correctly; the deepest real frame (`STATE_SNAPSHOT`, 5) decodes; 100 000-deep arrays, 40 000-deep objects and 200 000 unbalanced brackets are refused; a UTF-16LE body is refused, including one hiding 501 levels behind U+5C22 (both added by the final acceptance review; they failed on iOS and passed on Android before its correction). Before the fix Android threw `StackOverflowError` on two rows and accepted the rest |
+| SEC-001 | `JsonNestingDepthTest` (Android, 256 KiB thread), `JSONNestingDepthTests` (iOS, 512 KiB thread — the cooperative pool's size) | the attack is refused, and a frame at the limit still decodes, on a small stack; iOS's `JSONValue` bounds its own recursion with the scanner bypassed (fails with that guard removed: `SIGBUS` at 400 levels); the vectors' unknown-field row fails with the scanner removed |
+| SEC-006 | `DeviceLocalDirectoryTests` (iOS, `RideLinkPlatform`) | `security/`, `music/` and `transfer_cache/` are created and `isExcludedFromBackup`; a cleared flag is restored by the next `prepare` and contents survive it; `trusted_peers.json`, written atomically into the excluded directory, reloads unchanged in a fresh store |
+| SEC-006 | `BackupExclusionEnforcementTests` (iOS, 9, scripted attribute) | `prepare` throws when the flag cannot be set or does not read back; every guard failure is reported and every call retries; while it fails, a pin is trusted in memory and not written, `peer_id` is not written, no transfer `.part` is opened and no verified file is committed; a forget still removes the pin from disk without writing a memory-only one; on recovery the held pin is persisted and the transfer succeeds; with the exclusion applied, behaviour (including ADR-012's pin-replacement refusal) is unchanged. The writer tests fail with the guards removed |
+| SEC-011 | `hex-identifiers/` vectors, 96 rows (`HexIdentifierVectorTest` / `HexIdentifierVectorTests`); 3 new rows in `transfer-messages/` and `manifest-messages/` | every hex identifier kind is ASCII `0-9a-f` only on both platforms; before the fix iOS accepted 27 fullwidth values Android refused. `testLowercaseASCIIHexDigitIsExactlySixteenCharacters` checks the predicate over all printable ASCII and against `Character.isHexDigit`'s fullwidth cases |
+
+**MANUAL REQUIRED (SEC-006, no iPhone available — DEFERRED, HARDWARE NOT AVAILABLE).** On an iPhone
+with RideLink paired and a library imported: (1) Settings → [name] → iCloud → Manage Storage →
+Backups → this iPhone: RideLink's backup size stays near zero with a large imported library; (2)
+restore a second iPhone from that backup, and separately set one up with Quick Start, and confirm
+RideLink starts each time with an empty library, no trusted peer and a fresh identity, and pairs anew;
+(3) on the original phone, confirm trusted reconnect, the library and cached transfers are unchanged
+after an app update installed over the top. Record what was measured in `docs/test-results/`;
+whether Quick Start's direct transfer honours the exclusion has not been observed. SEC-001's and SEC-011's behaviour does not depend on hardware.
+
 ## *Forget peer* additions (19 October 2026) — STATUS §4 problem 126, ADR-012 Amendment A1
 
 Software regressions. No wire change, and no vector moved: `PeerTrust.recheck` is the pin half of
@@ -8,9 +187,9 @@ the already-pinned `decide`.
 | Test | Platform / layer | What it proves |
 |---|---|---|
 | `ForgetPeerTest` / `ForgetPeerTests` | `:core` / `RideLinkCore` | `ForgetPeerPolicy` permits only `IDLE`, over every status. `recheck` maps absent to `PairingRequired`, equal to `Trusted` and different to `pin_mismatch`, and agrees with `decide`. `forget` removes only the selected record |
-| `TrustedPeerPersistenceTest` (new case) / `FileTrustedPeerStoreForgetTests` | `:data` / `RideLinkPlatform` | The file store forgets one record durably, keeps the other, and leaves the `peer_id` file byte-identical with nothing else created. On iOS, a forget whose write fails **throws** and leaves the peer trusted in memory and on disk |
-| `ForgetPeerTrustGateTest` / `ForgetPeerTrustGateTests` | `:network` / `RideLinkPlatform`, real managers, real loopback TLS 1.3 | (a) after both phones forget, the next dial shows equal six digits, nothing authenticates until both confirm, and both pins are rewritten. (b) A forget that lands **after the handshake read the pin** (forced deterministically by a store that runs the forget on that lookup) shows the code, never `PeerTrusted`/`Connected`, and then pairs afresh. (c) One-sided: the phone that forgot never authenticates, even though the other phone connects on its own pin. (d) A pin *replaced* in that window is refused as `pin_mismatch`, with no prompt |
-| `SessionCoordinatorForgetPeerTest` | `:app`, real `SessionCoordinator` | In `IDLE`, only the selected pin goes; the list refreshes, the identity prefix is unchanged and the `pin_mismatch` alert clears. The forget is refused in `DISCOVERING`, `PAIRING`, `CONNECTED`, `RIDE_ACTIVE` and `RECONNECTING`, with nothing changed and nothing torn down. *End session* then reaches `IDLE` through `TeardownComplete`, after which the forget succeeds. A persistence failure returns `FAILED` and keeps the phone listed. A new pairing appears in the list |
+| `TrustedPeerPersistenceTest` (new case) / `FileTrustedPeerStoreForgetTests` | `:data` / `RideLinkPlatform` | The file store forgets one record durably, keeps the other, and leaves the `peer_id` file byte-identical with nothing else created. On iOS, a forget whose write fails **throws** and leaves the peer trusted in memory and on disk *(superseded by ADR-012 A10: now `.notPersisted`, memory first — see the integration section above)* |
+| `ForgetPeerTrustGateTest` / `ForgetPeerTrustGateTests` | `:network` / `RideLinkPlatform`, real managers, real loopback TLS 1.3 | (a) after both phones forget, the next dial shows equal six digits, nothing authenticates until both confirm, and both pins are rewritten. (b) A forget that lands **after the handshake read the pin** (forced deterministically by a store that runs the forget on that lookup) shows the code, never `PeerTrusted`/`Connected`, and then pairs afresh. (c) One-sided: the phone that forgot never authenticates, even though the other phone connects on its own pin. (d) A pin *replaced* in that window is refused as `pin_mismatch`, with no prompt *(since ADR-012 A10, reported as `UnsolicitedHandshakeRefused` on the dialled phone)* |
+| `SessionCoordinatorForgetPeerTest` | `:app`, real `SessionCoordinator` | In `IDLE`, only the selected pin goes; the list refreshes, the identity prefix is unchanged and the `pin_mismatch` alert clears. The forget is refused in `DISCOVERING`, `PAIRING`, `CONNECTED`, `RIDE_ACTIVE` and `RECONNECTING`, with nothing changed and nothing torn down. *End session* then reaches `IDLE` through `TeardownComplete`, after which the forget succeeds. A persistence failure returns `FAILED` and keeps the phone listed *(superseded by ADR-012 A10: `NOT_PERSISTED`, untrusted now, retry)*. A new pairing appears in the list |
 | `UiLabelsTest` / `UiPresentationTests` (new cases) | `:app` / `RideLinkPlatform` | The button's hint is null only in `IDLE`. The confirmation names the six-digit code and says the identity is kept, and no copy says "peer" |
 | `ForgetPeerSessionRaceTests` (ADR-012 A2) | `RideLinkPlatform`, real managers, real loopback TLS 1.3 | (e) **The review's race:** a forget admitted in `.idle`, then *Find other phone* during the actor hop, and that session authenticates silently on the pin. The forget's write is then **refused**, the pin is intact, and the session stays `CONNECTED`. A scratch run of this ordering against the unamended PR #27 head removed the live session's pin. (f) A forget written before the session began sends that session to the code. (g) At the lock, a session start issued during a write waits for it (absence proved over 300 ms), then every earlier admission is spent. (h) `pin_mismatch` recovery through the production `UiPresentation.sessionAction`: a reinstalled phone (same `peer_id`, new key) is refused, and the phone stays in `DISCOVERING` with *Stop searching* offered and *Forget* disabled. *Stop searching* reaches `.idle`, *Forget* succeeds, and *Find other phone* pairs the new key only after both users confirm |
 | `SessionCoordinatorForgetPeerTest` (two new cases, ADR-012 A2) | `:app`, real `SessionCoordinator` | The same `pin_mismatch` recovery through `sessionAction`, `cancelDiscovery` and `forgetPeer`, with the alert cleared at the end. `forgetPeer` is held to a non-suspending function type, which is why Android has no equivalent of the iOS race |
@@ -31,8 +210,8 @@ Read no SAS digits aloud into any record, and let the users press every security
    *Not connected* (`IDLE`). Check that *Forget* is disabled, with a reason, before this, and enabled
    after it.
 2. On **both** phones, under *Paired phones*, tap *Forget* on the other phone, read the dialog, and
-   confirm. The row disappears. Expect a log line `forgot peer:xxxxxx… (spki:xxxxxx…)`, with no full
-   identifier. This phone's own identity prefix in *Connection diagnostics* does not change. Music
+   confirm. The row disappears. Expect a log line `forgot peer:xxxxxx… (spki:xxxxxx…): FORGOTTEN` (iOS: `: forgotten`), with no full
+   identifier. Any other outcome (`NOT_PERSISTED`) keeps the phone on screen with *Try again*. This phone's own identity prefix in *Connection diagnostics* does not change. Music
    library and settings are unchanged.
 3. **I-02:** on one phone tap *Find other phone*, then on the other. Both screens show *Check the
    code* with six digits. The users confirm that the digits are identical and that there are exactly
@@ -478,14 +657,16 @@ Vector directories that exist specifically because of the correction pass:
 | `manifest-paging/` | Page boundaries must be computed the same way on both sides, or one peer's pages are rejected by the other. 1 / 1 000 / 5 000 entries plus pathological metadata |
 | `manifest-paging-errors/` | Twelve failure cases; each asserts the error code *and* that the live manifest is unchanged |
 | `manifest/` | Presence/delta classification across all six local-vs-remote states; a platform that disagreed here would show one peer a track as available when the other peer's manifest no longer lists it |
-| `manifest-messages/` (ADR-023) | Field-level `MANIFEST_*` envelope validation: every required field, every wrong type, malformed `manifest_id`/digest, the 512-scalar display-field clamp enforced at parse time as well as at build time. 35 rows |
-| `transfer-messages/` (ADR-023) | Field-level `TRANSFER_*` envelope validation: malformed/uppercase/truncated `content_hash`, negative/overflow `size_bytes`, malformed `transfer_id`, chunk-count-vs-size-bytes cross-check, `bulk_token` shape. A bound enforced on one platform and not the other means a malicious or malformed offer one phone rejects and the other accepts. 44 rows |
+| `manifest-messages/` (ADR-023) | Field-level `MANIFEST_*` envelope validation: every required field, every wrong type, malformed `manifest_id`/digest, the 512-scalar display-field clamp enforced at parse time as well as at build time, a fullwidth-hex digest refused (SEC-011). 36 rows |
+| `transfer-messages/` (ADR-023) | Field-level `TRANSFER_*` envelope validation: malformed/uppercase/truncated `content_hash`, negative/overflow `size_bytes`, malformed `transfer_id`, chunk-count-vs-size-bytes cross-check, `bulk_token` shape. A bound enforced on one platform and not the other means a malicious or malformed offer one phone rejects and the other accepts. Fullwidth-hex `content_hash`/`bulk_token` refused (SEC-011). 46 rows |
 | `transfer-fsm/` (ADR-023) | The transfer state machine (IDLE→QUEUED→NEGOTIATING→TRANSFERRING→VERIFYING→COMPLETE/FAILED/CANCELLED): the full `(status, event) -> (status, actions)` cross-product, mirroring `voice-fsm/`'s shape, including that every terminal status stays terminal. 47 rows |
 | `session-clock/`, `ordering/`, `drift/`, `queue/` (ADR-024) | Phase 5's four pure tables. A drift ladder that disagreed about the 120 ms boundary, or a queue whose revision advanced on a no-op on one phone only, would desynchronise two devices with no error anywhere — the exact silent divergence this directory exists to catch. Each is regenerated by an independent third transcription in `tools/`, and the two platforms' runners assert the identical rows |
 | `playback-messages/`, `queue-messages/` (ADR-024) | Field-level `PLAY`/…/`PLAYBACK_STATE` and `QUEUE_*` validation, 94 + 85 rows. Accepted rows assert the **re-encoded** payload, so encode and parse are pinned as inverses and an unknown field provably cannot survive a round trip. `queue-messages/` additionally asserts structurally that no encoder can emit a `status` field — the one ADR-024 §6 removed from the wire |
 | `bulk-framing/` (ADR-023) | The RLB1 binary bulk-frame header: magic mismatch, negative/overflow `byte_length` (unsigned-length parsing, never a signed-overflow "negative length"), oversized chunk, truncated header, the exact 64 KiB boundary, multiple frames in one buffer, one-byte-at-a-time feed. A parser that allocates before validating length here is the resource-exhaustion vector ADR-023 exists to close. 15 rows |
 | `identity/` | SPKI formatting and pin semantics, including certificate re-issue with an unchanged key; the DER length/INTEGER encodings and the exact TBSCertificate bytes. A one-byte difference here produces a different `identity_spki_sha256` on one phone than the other, which presents to the user as an unexplained `pin_mismatch` mid-ride — i.e. exactly what a real attack looks like |
 | `dedup/` | `conn_tiebreak` pairs ⇒ which side's initiated connection survives. Catches an implementation that conflates initiator with leader |
+| `hex-identifiers/` (SEC-011) | Every hex identifier kind ⇒ valid or not, over canonical, boundary, uppercase, length and non-ASCII values. A `peer_id` of fullwidth digits validated on iOS and was refused on Android — one phone accepting an identifier the other cannot represent. 96 rows |
+| `connection-admission/` (ADR-030) | The local admission rules both phones must apply identically: §4.5's pairing rate limit step by step (sliding window, refusal not recorded, independent addresses, eviction when full), the unauthenticated-connection bound (8 total, 2 per address, exact release) and the pre-authentication frame budget (16), plus every constant. 19 rows |
 | `session-gate/` | The trust gate (ADR-019): every `ControlEvent` × every session status ⇒ the `SessionEvent` it implies. A platform that read `Connected` as implicit pairing success would let an unknown peer reach `CONNECTED` before the six digits were shown — which is what happened, and what no per-platform test caught. Generated by `tools/generate_session_gate_vectors.py`, an independent third transcription of the rules; edit the generator, never the JSON |
 | `audio-state/` | The `AUDIO_STATE` message (PROTOCOL §4.4/§4.4.1): §4.4's representable-states table encoded, every field missing and every field wrong-typed, both bounds at and past their edges, explicit-null versus absent nullable fields, derived `media_quality` for every profile value, the publisher's monotonic `revision` including the states that must **not** move it, the `revision_epoch` that scopes it (§4.4.2, ADR-021 Amendment A7) — minted only by the same step that restarts the counter, and on the receiving side: a new epoch accepted over a higher floor, a superseded one refused and counted separately from a stale revision, and the 8-epoch bound's evicted lifetime read as new again — and the receiver dropping anything not strictly greater **within one epoch**. Both platforms also **scan the file's data** for platform audio vocabulary, which ADR-016 forbids from the wire — so a future field that leaked `A2DP` or a headset model fails a laptop test rather than reaching a peer. 98 rows, generated by `tools/generate_audio_state_vectors.py`, which self-checks that privacy invariant before writing |
 | `intercom/` | The intercom transmission gate (ARCHITECTURE §6.3, ADR-021 §4): `(policy, state, input) -> (state, actions, transmitting)` across all five modes, the five presets field for field, both wire-mode mappings, and the VOX threshold/hangover edges. Its central invariant is that **no action can open or close capture** — a gate implemented on one phone as "PTT opens the mic" would thrash a Bluetooth endpoint per utterance, which is the product's single largest risk. 58 rows, generated by `tools/generate_intercom_vectors.py`, an independent third transcription; edit the generator, never the JSON |

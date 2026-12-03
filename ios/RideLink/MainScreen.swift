@@ -95,6 +95,15 @@ struct MainScreen: View {
                 }
             }
 
+            // ADR-030 Amendment A2: only while searching with a phone already trusted, because that is
+            // the only time an unknown phone is refused by default.
+            if coordinator.state.status == .discovering, coordinator.hasTrustedPeer, coordinator.pairingPrompt == nil {
+                PairNewPhoneCard(
+                    open: coordinator.pairingModeOpen,
+                    onOpen: { coordinator.pairNewPhone() },
+                    onCancel: { coordinator.cancelPairNewPhone() }
+                )
+            }
             if let alert = coordinator.securityAlert {
                 SecurityAlertCard(code: alert) { coordinator.dismissSecurityAlert() }
             }
@@ -169,11 +178,18 @@ struct MainScreen: View {
                 }
             }
 
-            if !coordinator.trustedPeerList.isEmpty {
+            // SEC-007: the explicit, confirmed way to revoke a trusted phone, offered in `.idle` (STATUS §4
+            // problem 126). Present whenever one is stored — or while a forget storage did not follow is still
+            // waiting for its retry, which can outlive the last listed phone.
+            if !coordinator.trustedPeerList.isEmpty || unsavedForget != nil {
                 VStack(alignment: .leading, spacing: RideDesign.md) {
                     Text("Paired phones").font(.title3.weight(.semibold)).foregroundStyle(.secondary)
                         .accessibilityAddTraits(.isHeader)
-                    PairedPhonesSection(peers: coordinator.trustedPeerList, status: coordinator.state.status) { peer in
+                    PairedPhonesSection(
+                        peers: coordinator.trustedPeerList,
+                        status: coordinator.state.status,
+                        unsaved: $unsavedForget
+                    ) { peer in
                         await coordinator.forgetPeer(peer)
                     }
                 }
@@ -206,6 +222,9 @@ struct MainScreen: View {
 
     @Environment(\.scenePhase) private var scenePhase
     @State private var rideModeVisible = false
+    /// A forget storage did not follow (SEC-007), held here so its message and Try again outlive the last
+    /// listed phone. Mirrors Android's `HomeScreen.unsavedForget`.
+    @State private var unsavedForget: TrustedPeer?
 
     /// Mirrors Android's `MainActivity.attemptPlaySharedTrackLocally`. Two cases, per closure-audit
     /// Finding G:
@@ -259,14 +278,19 @@ struct PairingCard: View {
         VStack(alignment: .leading, spacing: RideDesign.md) {
             Text("Check the code")
                 .font(.headline)
-            Text(prompt.peerDisplayName.isEmpty ? "Nearby phone" : prompt.peerDisplayName)
+            // SEC-009: the name is the other phone's own claim, sanitised but never verified — labelled
+            // as such, one line, clipped, so it cannot pose as part of the code or push it off the card.
+            Text(PairedPhonesText.reportedNameLabel(prompt.peerDisplayName))
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .clipped()
             Text("\(prompt.sas6.prefix(3)) \(prompt.sas6.suffix(3))")
                 .font(.system(size: 44, weight: .bold, design: .monospaced))
                 .frame(maxWidth: .infinity, alignment: .center)
                 .accessibilityLabel(prompt.sas6.map(String.init).joined(separator: " "))
-            Text("Both phones must show the same six digits. If they differ, tap They differ.")
+            Text("Both phones must show the same six digits. If they differ, tap They differ. Any phone can report any name; only the six digits show which phone this is.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
             HStack(spacing: RideDesign.md) {
@@ -283,62 +307,98 @@ struct PairingCard: View {
     }
 }
 
-/// The *Paired phones* list and its *Forget* control (STATUS §4 problem 126, ADR-012 Amendment A1).
-/// The mirror of Android's `PairedPhonesSection`.
+/// The *Paired phones* list and its *Forget* control (STATUS §4 problem 126, SEC-007; ADR-012 Amendments
+/// A1, A4 and A10). The mirror of Android's `PairedPhonesSection`.
 ///
 /// Forgetting is the only recovery ADR-012 allows from a changed identity key, so it is a deliberate,
 /// confirmed action: the dialog says that the next connection asks for the six-digit code again, and
 /// that nothing else on this phone changes. The button is disabled — with the reason shown — outside
 /// `.idle`, from the same `ForgetPeerPolicy` the coordinator enforces; the coordinator would refuse it
-/// anyway. Each row shows the pinned identity redacted to 6 hex (ARCHITECTURE §11).
+/// anyway.
+///
+/// Each row shows the name the other phone reported when it paired (already sanitised, SEC-009, and never
+/// a verified identity) and the pinned identity redacted to 6 hex (ARCHITECTURE §11), which is enough to
+/// tell two records apart and far too little to identify a device.
+///
+/// A forget that did not reach storage is **never** reported as done (SEC-007): the phone is untrusted for
+/// now and has left the list, so `unsaved` keeps it on screen — with the message that it may be trusted
+/// again after a restart, and Try again — until a retry is saved. The caller holds `unsaved` so that the
+/// message outlives the last listed phone.
 struct PairedPhonesSection: View {
     let peers: [TrustedPeer]
     let status: SessionStatus
+    @Binding var unsaved: TrustedPeer?
     let onForget: (TrustedPeer) async -> ForgetPeerResult
 
     @State private var confirming: TrustedPeer?
-    @State private var failure: String?
+    @State private var message: String?
 
     var body: some View {
         let unavailable = UiPresentation.forgetPeerUnavailableHint(status)
         VStack(alignment: .leading, spacing: RideDesign.sm) {
-            VStack(spacing: 0) {
-                ForEach(peers, id: \.peerId.value) { peer in
-                    HStack(spacing: RideDesign.lg) {
-                        VStack(alignment: .leading) {
-                            Text(peer.displayName)
-                            Text(peer.identitySpkiSha256.description)
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
+            if !peers.isEmpty {
+                VStack(spacing: 0) {
+                    ForEach(peers, id: \.peerId.value) { peer in
+                        HStack(spacing: RideDesign.lg) {
+                            VStack(alignment: .leading) {
+                                Text(PairedPhonesText.reportedName(peer))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                    .clipped()
+                                Text(peer.identitySpkiSha256.description)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Forget") {
+                                message = nil
+                                confirming = peer
+                            }
+                            .disabled(unavailable != nil)
                         }
-                        Spacer()
-                        Button("Forget") {
-                            failure = nil
-                            confirming = peer
-                        }
-                        .disabled(unavailable != nil)
+                        .padding(.horizontal, RideDesign.lg)
+                        .frame(minHeight: RideDesign.touch + RideDesign.sm)
                     }
-                    .padding(.horizontal, RideDesign.lg)
-                    .frame(minHeight: RideDesign.touch + RideDesign.sm)
+                }
+                .background(RideDesign.surface, in: RoundedRectangle(cornerRadius: RideDesign.radius))
+            }
+            if let phone = unsaved {
+                VStack(alignment: .leading, spacing: RideDesign.xs) {
+                    Text("\(PairedPhonesText.reportedName(phone)): \(UiPresentation.forgetPeerResultLabel(.notPersisted) ?? "")")
+                        .font(.footnote)
+                    Button("Try again") { forget(phone) }
+                        .buttonStyle(.bordered)
+                        .disabled(unavailable != nil)
                 }
             }
-            .background(RideDesign.surface, in: RoundedRectangle(cornerRadius: RideDesign.radius))
-            if let message = failure ?? unavailable {
-                Text(message).font(.footnote).foregroundStyle(.secondary)
+            if let text = message ?? unavailable {
+                Text(text).font(.footnote).foregroundStyle(.secondary)
             }
         }
         .alert(
-            confirming.map { "Forget \($0.displayName)?" } ?? "",
+            confirming.map { "Forget \(PairedPhonesText.reportedName($0))?" } ?? "",
             isPresented: Binding(get: { confirming != nil }, set: { if !$0 { confirming = nil } }),
             presenting: confirming
         ) { peer in
             Button("Forget phone", role: .destructive) {
                 confirming = nil
-                Task { failure = UiPresentation.forgetPeerResultLabel(await onForget(peer)) }
+                forget(peer)
             }
             Button("Cancel", role: .cancel) { confirming = nil }
         } message: { peer in
-            Text(UiPresentation.forgetPeerConfirmation(peer.displayName))
+            Text(UiPresentation.forgetPeerConfirmation(PairedPhonesText.reportedName(peer)))
+        }
+    }
+
+    private func forget(_ peer: TrustedPeer) {
+        Task {
+            let result = await onForget(peer)
+            message = result == .notPersisted ? nil : UiPresentation.forgetPeerResultLabel(result)
+            switch result {
+            case .notPersisted: unsaved = peer
+            case .forgotten, .notStored: if unsaved?.peerId == peer.peerId { unsaved = nil }
+            case .refusedSessionActive: break
+            }
         }
     }
 }
@@ -373,9 +433,40 @@ struct SecurityAlertCard: View {
             "The other phone's certificate is outside its validity window. Check the date and time on both phones."
         case "identity_mismatch":
             "The other phone's stated identity did not match its certificate. The connection was refused."
+        case "untrusted_peer":
+            "These two phones are not paired with each other. To pair a new phone, tap Pair a new phone "
+                + "on the phone that is already paired with another one."
         default:
             "The connection was refused."
         }
+    }
+}
+
+/// ADR-030 Amendment A2's explicit pairing mode. With a trusted phone already stored, an unknown
+/// phone is refused unless the user opens this; with none stored, a first meeting needs no extra step
+/// and this never appears.
+struct PairNewPhoneCard: View {
+    let open: Bool
+    let onOpen: () -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: RideDesign.sm) {
+            if open {
+                Text("Pairing mode is on").font(.headline)
+                Text("Open RideLink on the new phone. Pairing mode closes after one pairing attempt, or in 2 minutes.")
+                    .font(.footnote)
+                Button("Cancel", action: onCancel).buttonStyle(.bordered)
+            } else {
+                Text("Only your paired phone can connect.").font(.footnote)
+                Button("Pair a new phone", action: onOpen).buttonStyle(.bordered)
+            }
+        }
+        .padding(RideDesign.lg)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.secondary.opacity(0.08))
+        .cornerRadius(RideDesign.radius)
+        .accessibilityElement(children: .contain)
     }
 }
 
@@ -555,5 +646,19 @@ private struct DiagnosticsExportDocument: Transferable {
             Data(document.source.render().utf8)
         }
         .suggestedFileName(DiagnosticsExport.fileName)
+    }
+}
+
+/// The words of SEC-009's UI, kept identical to Android's `PairedPhones.kt` (`reportedName`,
+/// `reportedNameLabel`). The forget dialog and result words are `UiPresentation`'s, shared with tests.
+enum PairedPhonesText {
+    /// A stored name is the other phone's own claim, never a verified identity. Empty becomes neutral.
+    static func reportedName(_ phone: TrustedPeer) -> String {
+        phone.displayName.isEmpty ? "Unnamed phone" : phone.displayName
+    }
+
+    /// How the pairing card names the other phone — as a report, never as a verified identity.
+    static func reportedNameLabel(_ name: String) -> String {
+        name.isEmpty ? "The other phone did not report a name" : "Name reported by the other phone: \(name)"
     }
 }

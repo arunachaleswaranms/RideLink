@@ -53,6 +53,19 @@ class TestPeer(
             provider = TestTlsSupport.ConscryptTlsProvider,
         )
 
+    /** The same channel with ADR-030's listener deadlines shortened, for tests that wait them out. */
+    fun channel(
+        handshakeDeadlineMs: Long,
+        handoffDeadlineMs: Long = handshakeDeadlineMs,
+    ): TlsControlChannel =
+        TlsControlChannel(
+            identity = identity.identity,
+            ioDispatcher = Dispatchers.IO,
+            provider = TestTlsSupport.ConscryptTlsProvider,
+            handshakeDeadlineMs = handshakeDeadlineMs,
+            handoffDeadlineMs = handoffDeadlineMs,
+        )
+
     /** Adds [other]'s real identity to this peer's trust store, so a handshake connects silently. */
     fun trust(other: TestPeer) {
         trustedPeers.remember(
@@ -74,6 +87,8 @@ class TestPeer(
         scope: CoroutineScope,
         monotonicNowUs: () -> Long,
         channel: ControlChannel = channel(),
+        pairingDeadlineMs: Long = com.ridelink.core.security.ConnectionAdmission.PAIRING_DEADLINE_MS,
+        pairingModeWindowMs: Long = com.ridelink.core.security.ConnectionAdmission.PAIRING_MODE_WINDOW_MS,
     ): ControlSessionManager =
         ControlSessionManager(
             scope = scope,
@@ -82,6 +97,7 @@ class TestPeer(
             channel = channel,
             trustedPeers = trustedPeers,
             nowEpochSeconds = { TestTlsSupport.NOW_EPOCH_SECONDS },
+            pairingTimings = PairingTimings(pairingDeadlineMs = pairingDeadlineMs, pairingModeWindowMs = pairingModeWindowMs),
         )
 }
 

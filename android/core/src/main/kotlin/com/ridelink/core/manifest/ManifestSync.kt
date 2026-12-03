@@ -16,11 +16,59 @@ enum class ManifestKind {
     }
 }
 
-/** PROTOCOL §8.1's receiver-side error codes — the only two ways an open synchronisation fails. */
+/** PROTOCOL §8.1's receiver-side error codes — the ways an open synchronisation fails. */
 enum class ManifestSyncError {
     SEQUENCE_ERROR,
     DIGEST_MISMATCH,
     INCOMPLETE,
+
+    /**
+     * SEC-012 (PROTOCOL §8.1 rule 11): the synchronisation announced, or tried to stage, more than
+     * [ManifestStagingLimits] allows. **Local only** — never sent on the wire; the previous catalogue
+     * stays in force exactly as for any other abort.
+     */
+    RESOURCE_LIMIT,
+}
+
+/**
+ * SEC-012 — the bounds one incoming manifest synchronisation is staged under (PROTOCOL §8.1 rule 11,
+ * ADR-013 Amendment A1). Pinned by `protocol/vectors/manifest-paging-errors/`.
+ *
+ * [maxItems] bounds `total_entries + total_removed` as announced in `MANIFEST_BEGIN` and, through rule
+ * 11's incremental count, everything that can ever be staged. [maxStagedBytes] bounds the staged
+ * metadata measured by [stagedCost] — so a peer that announces few entries but fills each with the
+ * largest strings a frame allows is bounded too. The defaults are the product decision recorded in
+ * ADR-013 Amendment A1: ten times the documented 5 000-track library, and 32 MiB, which a typical
+ * ~400-byte entry reaches only past 80 000 entries.
+ */
+data class ManifestStagingLimits(
+    val maxItems: Long = MAX_ITEMS,
+    val maxStagedBytes: Long = MAX_STAGED_BYTES,
+) {
+    companion object {
+        const val MAX_ITEMS = 50_000L
+        const val MAX_STAGED_BYTES = 33_554_432L
+        const val ITEM_OVERHEAD_BYTES = 64L
+
+        val DEFAULT = ManifestStagingLimits()
+
+        /** The staged cost of one entry: a fixed overhead plus the UTF-8 length of every string it carries. */
+        fun stagedCost(entry: ManifestEntry): Long =
+            ITEM_OVERHEAD_BYTES +
+                utf8(entry.contentHash?.value.orEmpty()) +
+                utf8(entry.quickId.value) +
+                utf8(entry.workKey) +
+                utf8(entry.title) +
+                utf8(entry.artist) +
+                utf8(entry.album) +
+                utf8(entry.codec) +
+                utf8(entry.filename)
+
+        /** The staged cost of one `removed` hash. */
+        fun stagedCost(removed: ContentHash): Long = ITEM_OVERHEAD_BYTES + utf8(removed.value)
+
+        private fun utf8(s: String): Long = s.encodeToByteArray().size.toLong()
+    }
 }
 
 /** One event delivered to [ManifestSyncStateMachine], one per PROTOCOL §8.1 wire message plus two transport events. */
@@ -90,6 +138,7 @@ sealed class ManifestSyncStepResult {
  */
 class ManifestSyncStateMachine(
     initialRevision: Long,
+    private val limits: ManifestStagingLimits = ManifestStagingLimits.DEFAULT,
 ) {
     var liveRevision: Long = initialRevision
         private set
@@ -103,6 +152,7 @@ class ManifestSyncStateMachine(
         val stagedRemoved: MutableList<ContentHash> = mutableListOf(),
         val totalEntries: Int,
         val totalRemoved: Int,
+        var stagedBytes: Long = 0,
     )
 
     private var open: OpenSync? = null
@@ -122,9 +172,14 @@ class ManifestSyncStateMachine(
             }
         }
 
+    @Suppress("ReturnCount") // one early return per refusal: the limit, then the delta base
     private fun applyBegin(event: ManifestSyncEvent.Begin): ManifestSyncStepResult {
         // Rule 8: a new Begin implicitly aborts any open sync — not itself an error for the new one.
         open = null
+        // SEC-012, rule 11: refused before anything is staged — the announcement alone is too large.
+        if (event.totalEntries.toLong() + event.totalRemoved.toLong() > limits.maxItems) {
+            return ManifestSyncStepResult.Aborted(ManifestSyncError.RESOURCE_LIMIT)
+        }
         if (event.kind == ManifestKind.DELTA && event.baseRevision != liveRevision) {
             return ManifestSyncStepResult.Aborted(ManifestSyncError.SEQUENCE_ERROR)
         }
@@ -151,8 +206,26 @@ class ManifestSyncStateMachine(
         if (sync.kind == ManifestKind.FULL && event.removed.isNotEmpty()) {
             return abortAndReturn(ManifestSyncError.SEQUENCE_ERROR)
         }
+        // SEC-012, rule 11: the announced totals are enforced **as pages arrive**, not only at
+        // MANIFEST_END. Every legitimate page carries at least one item, so a synchronisation of N
+        // items has at most N pages; and nothing beyond the announced counts is ever staged.
+        if (sync.expectedPage.toLong() >= sync.totalEntries.toLong() + sync.totalRemoved.toLong()) {
+            return abortAndReturn(ManifestSyncError.SEQUENCE_ERROR)
+        }
+        if (sync.stagedEntries.size.toLong() + event.entries.size > sync.totalEntries ||
+            sync.stagedRemoved.size.toLong() + event.removed.size > sync.totalRemoved
+        ) {
+            return abortAndReturn(ManifestSyncError.SEQUENCE_ERROR)
+        }
+        val pageCost =
+            event.entries.sumOf { ManifestStagingLimits.stagedCost(it) } +
+                event.removed.sumOf { ManifestStagingLimits.stagedCost(it) }
+        if (sync.stagedBytes + pageCost > limits.maxStagedBytes) {
+            return abortAndReturn(ManifestSyncError.RESOURCE_LIMIT)
+        }
         sync.stagedEntries.addAll(event.entries)
         sync.stagedRemoved.addAll(event.removed)
+        sync.stagedBytes += pageCost
         sync.expectedPage += 1
         return ManifestSyncStepResult.Continue
     }

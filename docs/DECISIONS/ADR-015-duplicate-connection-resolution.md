@@ -150,3 +150,17 @@ have initiated the surviving connection.
 [ADR-010 Amendment A2](ADR-010-internal-leader-election.md#amendment-a2--26-august-2026--correction-to-amendment-a1) and
 [ARCHITECTURE §4.2](../ARCHITECTURE.md#42-duplicate-and-simultaneous-connections) carry the same
 correction.
+
+## Amendment A3 — 29 November 2026 — candidates are compared only with their own identity
+
+SEC-003 (STATUS §4 problem 143). The rule — the connection initiated by the larger `conn_tiebreak`
+survives — is unchanged. Its *scope* was wrong in the implementation on both platforms: the arbiter
+held one inbound and one outbound candidate for the whole listener, so connections from two
+different hosts were resolved against each other, a second same-direction candidate overwrote and
+leaked the first, and a tie closed only one of two sockets. Candidates are now held per remote
+identity — the claimed `peer_id` **and** the SPKI the certificate proved — so only connections from
+the same identity are ever compared; a newer same-direction candidate displaces the older, which is
+closed with `BYE duplicate_connection`; a tie closes both; at most 8 identities are held; and every
+candidate leaves by exactly one route that promotes or closes it. Full decision:
+[ADR-030 §4](ADR-030-unauthenticated-connection-admission.md). No wire change; `vectors/dedup/` is
+unchanged because the comparison itself is unchanged.

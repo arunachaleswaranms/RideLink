@@ -1,3 +1,5 @@
+import CryptoKit
+import Darwin
 import Foundation
 import RideLinkCore
 import XCTest
@@ -151,6 +153,7 @@ final class CrossPlatformInteropTests: XCTestCase {
         )
         report["sentPlaybackStateAfterReconnect"] = await session.manager.playbackRelay()
             .send(state, authorizingGeneration: generation2)
+        try await fetchOneTransfer(peer: peer, manager: session.manager, reportDir: reportDir, report: &report)
         try write(text: "done", to: reportDir.appendingPathComponent("ios-phase"))
         // Give the Kotlin half a bounded window to observe the post-reconnect frame before this
         // process tears the socket down.
@@ -160,6 +163,73 @@ final class CrossPlatformInteropTests: XCTestCase {
         report["ok"] = true
         await session.manager.shutdown()
     }
+
+    /// SEC-005 across the two implementations (ADR-023, ADR-030 §5): this half is the **requester**.
+    /// It asks the Kotlin half for a deterministic payload with a real `TRANSFER_REQUEST`, takes the
+    /// real `TRANSFER_OFFER`, and — before fetching — sends two hostile connections at the provider's
+    /// bulk port: bytes that are not TLS at all, and a TLS client whose identity is not the peer's.
+    /// The production `TransferManager` then fetches over a second, SPKI-pinned TLS connection; the
+    /// bytes must arrive intact, and the transfer must have survived both probes.
+    private func fetchOneTransfer(
+        peer: TestPeer, manager: ControlSessionManager, reportDir: URL, report: inout [String: Any]
+    ) async throws {
+        let payload = Self.transferPayload()
+        let expectedHash = ContentHash("sha256:" + Self.hex(Array(SHA256.hash(data: Data(payload)))))
+        report["transferContentHash"] = expectedHash.value
+        try await expect("the Kotlin half installed its transfer sink", timeout: 120) {
+            FileManager.default.fileExists(atPath: reportDir.appendingPathComponent("android-transfer-ready").path)
+        }
+        let transfers = TransferInbox()
+        await manager.transferRelay().setSink(transfers)
+        let transferId = TransferId("01J9Z4M0Q7XK2V8R3T6Y1N0TXF")
+        report["sentTransferRequest"] = await manager.transferRelay()
+            .send(.request(contentHash: expectedHash, transferId: transferId))
+        try await expect("the Kotlin half's TRANSFER_OFFER arrived", timeout: 60) { transfers.offer != nil }
+        guard case .offer(_, let sizeBytes, let chunkSize, let chunkCount, let bulkPort, let token)? = transfers.offer,
+              let port = UInt16(exactly: bulkPort) else { return XCTFail("no usable TRANSFER_OFFER") }
+        report["receivedOffer"] = "size=\(sizeBytes) chunk=\(chunkSize) chunks=\(chunkCount)"
+
+        // Probe 1: a host that is not speaking TLS at all.
+        let junk = try HostileHosts.silentTcp(port: port)
+        _ = Array("this is not a TLS ClientHello".utf8).withUnsafeBytes { Darwin.write(junk, $0.baseAddress, $0.count) }
+        report["junkProbeClosed"] = HostileHosts.closedByPeerWithin(junk, boundMs: 10_000)
+        Darwin.close(junk)
+        // Probe 2: a genuine TLS client whose identity is not the peer's — refused on its SPKI.
+        let stranger = try TestSessions.unpairedPeer("4444444444444444", name: "bulk-probe")
+        let wrongIdentity = try await stranger.channel().connect(host: HostileHosts.attackerHost, port: port)
+        var probeClosed = false
+        let probeDeadline = DispatchTime.now().uptimeNanoseconds + 10_000_000_000
+        while DispatchTime.now().uptimeNanoseconds < probeDeadline {
+            if case .connectionClosed = await wrongIdentity.readFrame() { probeClosed = true; break }
+        }
+        wrongIdentity.close()
+        report["wrongIdentityProbeClosed"] = probeClosed
+
+        // The real fetch, through the production requester.
+        guard let providerSpki = await manager.currentPeerSpki else { return XCTFail("no authenticated peer") }
+        let received = ReceivedBytes()
+        let transport = TransferManager(channel: peer.channel(), monotonicNowUs: {
+            Int64(DispatchTime.now().uptimeNanoseconds / 1_000)
+        })
+        let outcome = await transport.fetch(
+            transferId: transferId, host: "127.0.0.1", port: port, token: token,
+            expectedPeerSpki: providerSpki, expectedChunkCount: Int64(chunkCount), sink: received)
+        await transport.close()
+        let bytes = received.bytes
+        let receivedHash = ContentHash("sha256:" + Self.hex(Array(SHA256.hash(data: Data(bytes)))))
+        report["bulkFetchOutcome"] = "\(outcome)"
+        report["bulkReceivedBytes"] = bytes.count
+        report["bulkReceivedSha256"] = receivedHash.value
+        let intact = outcome == .ok && receivedHash == expectedHash && bytes.count == payload.count
+        report["sentTransferResult"] = await manager.transferRelay()
+            .send(.result(transferId: transferId, ok: intact, sha256: receivedHash))
+        XCTAssertTrue(intact, "the Kotlin-served bytes did not arrive intact: \(outcome)")
+    }
+
+    /// Mirrored byte for byte by the Kotlin half: four chunks, the last one short.
+    private static func transferPayload() -> [UInt8] { (0 ..< 200_000).map { UInt8(($0 * 31 + 7) % 251) } }
+
+    private static func hex(_ bytes: [UInt8]) -> String { bytes.map { String(format: "%02x", $0) }.joined() }
 
     private func expect(_ what: String, timeout: TimeInterval, _ condition: @escaping () async -> Bool) async throws {
         let deadline = Date().addingTimeInterval(timeout)
@@ -181,6 +251,29 @@ final class CrossPlatformInteropTests: XCTestCase {
         guard let data = try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys, .prettyPrinted])
         else { return }
         try? data.write(to: url)
+    }
+}
+
+/// The Kotlin half's `TRANSFER_OFFER`, decoded by the production `TransferCodec` on this side.
+private final class TransferInbox: TransferSink, @unchecked Sendable {
+    private let lock = NSLock()
+    private var received: TransferMessage?
+    var offer: TransferMessage? { lock.withLock { received } }
+
+    func submit(_ message: TransferMessage, generation: Int64) {
+        guard case .offer = message else { return }
+        lock.withLock { received = message }
+    }
+}
+
+/// What the production requester streamed out of the bulk connection, in order.
+private final class ReceivedBytes: ChunkSink, @unchecked Sendable {
+    private let lock = NSLock()
+    private var buffer: [UInt8] = []
+    var bytes: [UInt8] { lock.withLock { buffer } }
+
+    func onChunk(index: Int64, bytes: [UInt8]) async {
+        lock.withLock { buffer.append(contentsOf: bytes) }
     }
 }
 

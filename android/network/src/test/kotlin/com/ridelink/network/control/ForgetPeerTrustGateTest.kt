@@ -117,7 +117,12 @@ class ForgetPeerTrustGateTest {
             }
         }
 
-    /** The re-check's third verdict: a pin *replaced* in the window is refused, never re-paired. */
+    /**
+     * The re-check's third verdict: a pin *replaced* in the window is refused, never re-paired. Since the security
+     * integration (ADR-012 Amendment A10) it is refused exactly as the handshake would have refused it, and B's dial
+     * *reached* A, so A reports it as ADR-012 Amendment A3's unsolicited refusal — `pin_mismatch` its own alert class,
+     * never a transition — rather than as a failed pairing (no pairing ever started).
+     */
     @Test
     fun `a pin replaced while the handshake was in flight is refused as pin_mismatch`() =
         runBlocking {
@@ -132,9 +137,10 @@ class ForgetPeerTrustGateTest {
 
                 sessionB.manager.connectTo("127.0.0.1", sessionA.port, b.local)
 
-                sessionA.awaitEvent { it is ControlEvent.PairingFailed }
-                val failure = sessionA.events.filterIsInstance<ControlEvent.PairingFailed>().single()
+                sessionA.awaitEvent { it is ControlEvent.UnsolicitedHandshakeRefused }
+                val failure = sessionA.events.filterIsInstance<ControlEvent.UnsolicitedHandshakeRefused>().single()
                 assertEquals(ERROR_CODE_PIN_MISMATCH, failure.code)
+                assertTrue(sessionA.events.none { it is ControlEvent.PairingRequired || it is ControlEvent.PairingFailed })
                 assertNull(sessionA.manager.pairingPrompt.value, "a pin mismatch is never resolved by pairing")
                 assertNeverAuthenticated(sessionA)
                 assertEquals(replacement, assertNotNull(a.trustedPeers.byPeerId(b.peerId)).identitySpkiSha256)

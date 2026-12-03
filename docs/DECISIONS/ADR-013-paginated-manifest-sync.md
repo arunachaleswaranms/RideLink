@@ -126,3 +126,45 @@ validated by the per-frame JSON decode. `quick_id` is always present, so entries
 | Rely on `MANIFEST_DELTA` alone | Only works after a successful first full sync, which is the exact case that was broken. And a large library edit overflows a delta too |
 | Buffer and reorder out-of-order pages | Adds a reassembly buffer and its edge cases to defend against something that cannot happen on TCP unless something is already wrong |
 | Digest over canonical JSON of each entry | Requires two independent implementations to agree on key order, number formatting and escaping. A cross-platform mismatch factory for no extra detection power |
+
+## Amendment A1 — 29 November 2026 — staging is bounded as it fills, and an open synchronisation expires (SEC-012)
+
+This ADR made a manifest arrive as bounded *frames*; it did not bound what a receiver *stages*. The
+announced totals were compared only at `MANIFEST_END`, so a trusted peer could announce one entry and send
+page after page — each a legal 256 KiB frame, empty pages included — and the receiver kept appending until
+memory ran out. And PROTOCOL §8.1 rule 6's 10 s deadline existed only as a `Timeout` event in the pure
+state machine: **neither coordinator ever fired it**, so a `MANIFEST_BEGIN` followed by silence held its
+staging for the rest of the session (STATUS §4 problem 150).
+
+**Decision** (PROTOCOL §8.1 rule 11, and rule 6 now enforced).
+
+1. **Announced totals are enforced incrementally.** A page is refused (`manifest_sequence_error`) the
+   moment it would stage more entries than `total_entries` or more removals than `total_removed`, or when
+   more pages have arrived than items were announced — every legitimate page carries at least one item
+   (`ManifestPaging.paginate` never emits an empty page; an empty manifest has zero pages).
+2. **Hard staging bounds** (`ManifestStagingLimits`): at most **50 000** items announced
+   (`total_entries + total_removed`), refused at `MANIFEST_BEGIN` before anything is staged; and at most
+   **32 MiB** of staged cost, where an entry costs 64 bytes plus the UTF-8 length of its eight strings and
+   a removed hash 64 plus its length — so few entries carrying the largest metadata a frame allows are
+   bounded too. Both abort with the local-only reason `manifest_resource_limit`, never sent on the wire.
+   **The values are a product decision** taken for this amendment: 50 000 is ten times the 5 000-track
+   library this ADR and REQUIREMENTS assume (the largest library measured on a phone is 3 460 tracks), and
+   a typical ~400-byte entry reaches 32 MiB only past 80 000 entries, so neither binds a real library. A
+   larger library is refused whole — the previous catalogue stays, the user sees no other phone's music —
+   rather than partially staged.
+3. **The deadline is fired.** Each coordinator arms PROTOCOL §8.1 rule 6's 10 s timer on every frame of an
+   open synchronisation and cancels it whenever the synchronisation ends (commit, abort, a new `BEGIN`, a
+   session boundary). On expiry the machine applies `Timeout` and the staging is released; a late
+   `MANIFEST_END` then finds nothing open and commits nothing.
+4. **Release on every exit.** Timeout, sender abort, sequence error, resource limit, a superseding
+   `BEGIN` and a control-link boundary all drop the staging; nothing partial is ever promoted (rule 5,
+   unchanged).
+5. **Duplicates are not refused.** Two library files with identical bytes legitimately produce two
+   entries with one `content_hash` (the generator does not deduplicate), so a duplicate is staged like any
+   entry and costs against the same bounds. A duplicate *page* was already a sequence error.
+
+Not changed: the frame cap, page sizing, the digest, the error codes on the wire, and rule 6's "retry once
+after 2 s", which no coordinator implements (a new `MANIFEST_REQUEST` follows the next authentication).
+**No wire change.** Pinned by 14 new rows of `protocol/vectors/manifest-paging-errors/` (35 in all; the 21
+existing rows unchanged) plus the file's `constants` and `entry_filler`, and by
+`SharedLibraryResourceLimitsTest` (Android) for the deadline and a 5 000-track synchronisation.

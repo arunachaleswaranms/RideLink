@@ -49,7 +49,7 @@ final class UiPresentationTests: XCTestCase {
 
     /// STATUS §4 problem 126: the button and the coordinator read one policy, and the copy says what
     /// forgetting costs. Mirrors Android's `UiLabelsTest`.
-    func testForgetIsOfferedOnlyInIdleAndItsConfirmationNamesTheSixDigitCode() {
+    func testForgetIsOfferedOnlyInIdleAndItsConfirmationNamesTheSixDigitCode() throws {
         let statuses: [SessionStatus] = [.idle, .discovering, .pairing, .connecting, .connected, .rideActive,
                                          .reconnecting, .disconnected, .ending, .error]
         for status in statuses {
@@ -62,7 +62,13 @@ final class UiPresentationTests: XCTestCase {
         XCTAssertTrue(confirmation.contains("identity"), "it says the identity is kept")
         XCTAssertFalse(confirmation.localizedCaseInsensitiveContains("peer"))
         XCTAssertNil(UiPresentation.forgetPeerResultLabel(.forgotten))
-        XCTAssertTrue(UiPresentation.forgetPeerResultLabel(.failed)?.contains("still trusted") ?? false)
+        // SEC-007 / ADR-012 Amendment A10: a forget storage did not follow is never worded as done, says the phone
+        // may return after a restart, and offers the retry. (Before the security integration this was `.failed`,
+        // "still trusted".)
+        let unsaved = try XCTUnwrap(UiPresentation.forgetPeerResultLabel(.notPersisted))
+        XCTAssertTrue(unsaved.contains("could not save") && unsaved.contains("after RideLink restarts") && unsaved.contains("Try again"))
+        XCTAssertFalse(unsaved.localizedCaseInsensitiveContains("forgotten"), "never reported as done")
+        XCTAssertTrue(UiPresentation.forgetPeerResultLabel(.notStored)?.contains("already forgotten") ?? false)
         XCTAssertTrue(UiPresentation.pinMismatchExplanation.contains("Paired phones"))
     }
 }

@@ -24,15 +24,48 @@ public enum PromoteResult: Sendable, Equatable {
 /// digest loop — one hashing code path, not two, and it already hashes from a file URL exactly as
 /// written to disk, never from bytes buffered in memory.
 public struct CacheStorage: Sendable {
+    private let root: URL
     private let incomingDir: URL
     private let mediaDir: URL
+    private let beforeWrite: @Sendable () throws -> Void
+    private let freeSpaceBytes: @Sendable (URL) -> Int64?
 
     /// - Parameter root: this cache's own directory — RideLink-owned storage under Application
     ///   Support (never a security-scoped external URL), the same convention `MusicCoordinator`
     ///   already uses for the Phase 3 music root.
-    public init(root: URL) {
+    /// - Parameter beforeWrite: run before a transfer's bytes first reach disk and before a verified
+    ///   file is committed — in the app, `DeviceLocalDirectory.writeGuard` for `transfer_cache/`
+    ///   (SEC-006). While it throws, nothing is written: the transfer fails through the existing
+    ///   I/O-error path, and the next transfer retries. Nothing else in the app depends on it.
+    /// - Parameter freeSpaceBytes: SEC-012 — free bytes on the volume holding `root`, for
+    ///   `TransferAdmission`. A test passes a fixed answer; production asks the volume. Nil means
+    ///   "could not be read" and fails closed.
+    public init(
+        root: URL,
+        beforeWrite: @escaping @Sendable () throws -> Void = {},
+        freeSpaceBytes: @escaping @Sendable (URL) -> Int64? = CacheStorage.volumeFreeSpace
+    ) {
+        self.root = root
         incomingDir = root.appendingPathComponent("incoming", isDirectory: true)
         mediaDir = root.appendingPathComponent("media", isDirectory: true)
+        self.beforeWrite = beforeWrite
+        self.freeSpaceBytes = freeSpaceBytes
+    }
+
+    /// SEC-012: how many bytes a transfer could still write under this cache's root (ADR-023
+    /// Amendment A8). Nil — which `TransferAdmission` treats as "do not write" — when the volume
+    /// cannot answer.
+    public func availableBytes() -> Int64? {
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        return freeSpaceBytes(root)
+    }
+
+    /// The capacity iOS will make available for user-initiated, important data — what it reports to
+    /// the user as free — falling back to the plain available capacity.
+    public static let volumeFreeSpace: @Sendable (URL) -> Int64? = { url in
+        let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
+        if let important = values?.volumeAvailableCapacityForImportantUsage { return important }
+        return values?.volumeAvailableCapacity.map(Int64.init)
     }
 
     private func safeName(_ contentHash: ContentHash) -> String { contentHash.hex }
@@ -55,6 +88,7 @@ public struct CacheStorage: Sendable {
     /// Opens (creating the parent directory, truncating any stale partial) the `.part` file for
     /// streaming writes.
     public func openPartForWrite(_ contentHash: ContentHash) throws -> FileHandle {
+        try beforeWrite()
         try FileManager.default.createDirectory(at: incomingDir, withIntermediateDirectories: true)
         let url = partFile(contentHash)
         // `createFile` both creates a fresh empty file and truncates an existing one — the same
@@ -91,6 +125,7 @@ public struct CacheStorage: Sendable {
             return .hashMismatch
         }
         do {
+            try beforeWrite()
             try FileManager.default.createDirectory(at: mediaDir, withIntermediateDirectories: true)
             let target = mediaFile(contentHash)
             // Same filesystem (both under this cache's own root), so a move failure is a real I/O

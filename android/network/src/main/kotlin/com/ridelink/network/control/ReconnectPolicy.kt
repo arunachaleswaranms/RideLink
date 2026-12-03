@@ -4,6 +4,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.random.Random
 
 /**
  * PROTOCOL §10: `0.5, 1, 2, 4, 8, 8, 8 … s` with ±20% jitter, budget 120 s total, then
@@ -43,10 +44,13 @@ enum class LinkLossReason { NETWORK, BYE, DUPLICATE_CONNECTION, USER_ENDED }
  *   budget play out supplies a faster clock.
  * @property exhaustionHook runs after a ladder has decided its budget is spent and before that
  *   decision may take effect; a test holds it to place a promotion between the two.
+ * @property random the ladder's jitter source ([ReconnectPolicy]). It used to be a constructor
+ *   parameter of [ControlSessionManager] of its own; it is the ladder's and nothing else's.
  */
 class ReconnectSeams(
     val delayMs: suspend (Long) -> Unit = { ms -> delay(ms) },
     val exhaustionHook: suspend () -> Unit = {},
+    val random: Random = Random,
 )
 
 /**
@@ -106,9 +110,11 @@ class ReconnectController(
      * the 120 s budget is spent with no success, never for a run that has already ended, and must
      * [commitExhaustion] before acting (see the class comment).
      *
-     * A restart continues the budget it finds; only a promoted connection ([connectionPromoted])
-     * or [reset] refreshes it. Every production [start] follows a promotion (`RECONNECTING` is
-     * reachable only from a connected session), so each link loss gets a full budget.
+     * A restart continues the budget it finds; only [reset] — or a [connectionPromoted] asked to refill
+     * it — refreshes it. In production the refill is an authentication's ([ControlSessionManager] calls
+     * [reset] when a session passes the trust gate, and `connectionPromoted(refillBudget = false)` at
+     * promotion: SEC-002, CLAUDE.md rule 30), and `RECONNECTING` is reachable only from an authenticated
+     * session, so each link loss gets a full budget.
      */
     fun start(
         onAttempt: suspend () -> Boolean,
@@ -172,7 +178,8 @@ class ReconnectController(
     /**
      * Ends [run] as exhausted if, and only if, it is still the run that owns the budget, and says
      * whether it did. False means a promotion, a restart or a cancel ended it first, and the
-     * exhaustion must have no effect. The spent budget is left spent: only a promotion refreshes it.
+     * exhaustion must have no effect. The spent budget is left spent: only [reset] (or a refilling
+     * [connectionPromoted]) refreshes it.
      */
     fun commitExhaustion(run: ReconnectRun): Boolean =
         synchronized(lock) {
@@ -184,9 +191,15 @@ class ReconnectController(
 
     /**
      * A connection was promoted — by this ladder's own attempt, by the peer dialling in, or by a
-     * first dial — so whatever run is in progress is over, and the next link loss starts from a
-     * full budget. The caller calls this inside the same critical section in which it takes
-     * ownership of the connection, so a pending exhaustion either committed before it or cannot.
+     * first dial — so whatever run is in progress is over. With [refillBudget] the next link loss also
+     * starts from a full budget; without it the budget stays as spent until [reset]. The caller calls
+     * this inside the same critical section in which it takes ownership of the connection, so a pending
+     * exhaustion either committed before it or cannot.
+     *
+     * [ControlSessionManager] passes `refillBudget = false`: promotion is not authentication, so a slot
+     * taken by a pairing nobody confirms must not refill the ladder (SEC-002, CLAUDE.md rule 30); the
+     * refill is its [reset] when the session passes the trust gate. The argument is required so that no
+     * caller refills by default.
      *
      * A run parked in its delay holds nothing and is cancelled. A run whose attempt is in flight is
      * **not** cancelled: that attempt may be the very coroutine performing this promotion (its own
@@ -194,11 +207,11 @@ class ReconnectController(
      * instead — its run is no longer current — and it ends at its next ownership check without
      * writing anything. Either way, correctness rests on the ownership check, not on cancellation.
      */
-    fun connectionPromoted() {
+    fun connectionPromoted(refillBudget: Boolean) {
         val parked =
             synchronized(lock) {
                 val running = job.takeIf { currentRun != null && attemptInFlightRun !== currentRun }
-                endRunLocked()
+                if (refillBudget) endRunLocked() else endRunKeepingBudgetLocked()
                 running
             }
         parked?.cancel()
@@ -224,9 +237,13 @@ class ReconnectController(
     }
 
     private fun endRunLocked() {
-        job = null
-        currentRun = null
+        endRunKeepingBudgetLocked()
         attempt = 0
         elapsedMs = 0
+    }
+
+    private fun endRunKeepingBudgetLocked() {
+        job = null
+        currentRun = null
     }
 }

@@ -4,10 +4,22 @@ import com.ridelink.core.protocol.DecodeResult
 import com.ridelink.core.protocol.Envelope
 import com.ridelink.core.protocol.EnvelopeCodec
 import com.ridelink.core.protocol.FrameLimits
+import com.ridelink.core.security.ConnectionAdmission
+import com.ridelink.core.security.HandshakeAdmission
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ClosedReceiveChannelException
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.DataInputStream
@@ -173,54 +185,217 @@ class ControlSocket internal constructor(
 }
 
 /**
- * One accepted connection failed before it became a [ControlSocket] — for TLS, its server
- * handshake — and has already been closed. The listener is still open, and the next accept may
- * succeed. Distinct from every other [IOException] an accept can throw, which means the listener
- * itself is gone (STATUS §4 problem 110).
- */
-class CandidateRejectedException(
-    cause: Throwable,
-) : IOException("inbound connection rejected before the control protocol: ${cause.javaClass.simpleName}", cause)
-
-/**
  * An accepting control-plane listener on an OS-selected dynamic TCP port (PROTOCOL §1). The port
  * is what discovery advertises, so exactly one socket is bound per session.
  *
- * [acceptOne] is supplied by the owning [ControlChannel]: it is where a TLS server handshake runs
- * and where a socket acquires its [ChannelSecurity], so that neither this class nor
- * [ControlSessionManager] has to know a transport exists.
+ * **Every inbound connection is handshaken concurrently, under a bound and a deadline**
+ * (SEC-004, ADR-030 §1). The listener used to run each TLS handshake *inside* `accept()`, one at a
+ * time, bounded only by a 5 s timeout per read — so one host that opened a socket and trickled a
+ * byte every few seconds held it forever, and the real peer behind it in the backlog was never
+ * answered. Now a dedicated loop takes connections off the socket as fast as they arrive and hands
+ * each to [upgrade] on its own coroutine:
+ *
+ * - **admission** — at most [ConnectionAdmission.MAX_PENDING_HANDSHAKES] connections are
+ *   between TCP accept and an `accept()` caller at once, and at most
+ *   [ConnectionAdmission.MAX_PENDING_HANDSHAKES_PER_ADDRESS] from one remote address
+ *   ([HandshakeAdmission]); anything beyond is closed at once, never queued;
+ * - **a deadline on the whole handshake** — [upgrade] runs under [withSocketDeadline], which closes
+ *   the socket when [handshakeDeadlineMs] elapses no matter how many reads were answered;
+ * - **a bounded handoff** — a handshaken connection that no `accept()` caller takes within
+ *   [handoffDeadlineMs] is closed (the bulk listener can be bound with nobody yet serving it);
+ * - **[close] drains everything** — the listening socket, every connection still handshaking or
+ *   waiting for a taker, and the loop itself.
+ *
+ * A failed handshake is that connection's failure, never the listener's (STATUS §4 problem 110), so
+ * [accept] only ever throws when the listener itself has gone.
+ *
+ * [upgrade] is supplied by the owning [ControlChannel]: it is where a TLS server handshake runs and
+ * where a socket acquires its [ChannelSecurity], so that neither this class nor
+ * [ControlSessionManager] has to know a transport exists. It must close the socket it was given on
+ * any failure, and may block — it runs on [ioDispatcher].
  */
 class ControlListener internal constructor(
     private val serverSocket: ServerSocket,
-    private val acceptOne: suspend (ServerSocket) -> ControlSocket,
+    ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val handshakeDeadlineMs: Long = ConnectionAdmission.TLS_HANDSHAKE_DEADLINE_MS,
+    private val handoffDeadlineMs: Long = ConnectionAdmission.HANDOFF_DEADLINE_MS,
+    maxPending: Int = ConnectionAdmission.MAX_PENDING_HANDSHAKES,
+    maxPendingPerAddress: Int = ConnectionAdmission.MAX_PENDING_HANDSHAKES_PER_ADDRESS,
+    private val upgrade: suspend (Socket) -> ControlSocket,
 ) : AutoCloseable {
+    private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
+    private val lock = Any()
+
+    /** Guarded by [lock]. */
+    private val admission = HandshakeAdmission(maxPending, maxPendingPerAddress)
+
+    /** Every raw socket between TCP accept and an `accept()` caller. Guarded by [lock]. */
+    private val inFlight = HashSet<Socket>()
+
+    /** Guarded by [lock]. */
+    private var closed = false
+
+    /**
+     * Rendezvous, so nothing is buffered beyond the bounded workers above. A connection handed over
+     * at the very instant its receiver is cancelled is closed rather than dropped on the floor.
+     */
+    private val ready = Channel<ControlSocket>(Channel.RENDEZVOUS, onUndeliveredElement = { it.close() })
+
+    /** Connections closed on arrival because their address, or the listener, was at its bound. */
+    private val refusedByAdmissionCount =
+        java.util.concurrent.atomic
+            .AtomicInteger()
+    val refusedByAdmission: Int get() = refusedByAdmissionCount.get()
+
+    /** Connections whose handshake failed or ran past [handshakeDeadlineMs]. */
+    private val failedHandshakesCount =
+        java.util.concurrent.atomic
+            .AtomicInteger()
+    val failedHandshakes: Int get() = failedHandshakesCount.get()
+
+    /** Handshaken connections nobody accepted within [handoffDeadlineMs]. */
+    private val unclaimedCount =
+        java.util.concurrent.atomic
+            .AtomicInteger()
+    val unclaimed: Int get() = unclaimedCount.get()
+
     val localPort: Int get() = serverSocket.localPort
 
-    suspend fun accept(): ControlSocket = acceptOne(serverSocket)
+    /** For tests: how many connections are between TCP accept and an `accept()` caller right now. */
+    internal val pendingCount: Int get() = synchronized(lock) { inFlight.size }
+
+    init {
+        scope.launch { acceptLoop() }
+    }
+
+    @Suppress("SwallowedException") // a failing accept() is the listening socket closing: the end of the loop
+    private fun acceptLoop() {
+        while (true) {
+            val raw =
+                try {
+                    serverSocket.accept()
+                } catch (io: IOException) {
+                    close()
+                    return
+                }
+            admit(raw)
+        }
+    }
+
+    private fun admit(raw: Socket) {
+        val address = raw.inetAddress?.hostAddress ?: UNKNOWN_ADDRESS
+        val admitted =
+            synchronized(lock) {
+                val ok = !closed && admission.tryAdmit(address)
+                if (ok) inFlight.add(raw)
+                ok
+            }
+        if (!admitted) {
+            refusedByAdmissionCount.incrementAndGet()
+            runCatching { raw.close() }
+            return
+        }
+        scope.launch {
+            try {
+                upgradeAndHandOff(raw)
+            } finally {
+                synchronized(lock) {
+                    inFlight.remove(raw)
+                    admission.release(address)
+                }
+            }
+        }
+    }
+
+    // Whatever ended the handshake, this one connection is closed and counted — never the listener's
+    // failure, and nothing for a caller to act on (STATUS §4 problem 110).
+    @Suppress("TooGenericExceptionCaught", "SwallowedException")
+    private suspend fun upgradeAndHandOff(raw: Socket) {
+        val upgraded =
+            try {
+                withSocketDeadline(raw, handshakeDeadlineMs) { upgrade(raw) }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                runCatching { raw.close() }
+                throw cancelled
+            } catch (failure: Throwable) {
+                failedHandshakesCount.incrementAndGet()
+                runCatching { raw.close() }
+                return
+            }
+        var delivered = false
+        try {
+            delivered = withTimeoutOrNull(handoffDeadlineMs) { ready.send(upgraded) } != null
+        } catch (failure: Throwable) {
+            upgraded.close()
+            throw failure
+        }
+        if (!delivered) {
+            unclaimedCount.incrementAndGet()
+            upgraded.close()
+        }
+    }
+
+    /** The next handshaken connection. Throws [IOException] only when the listener itself is gone. */
+    suspend fun accept(): ControlSocket =
+        try {
+            ready.receive()
+        } catch (closed: ClosedReceiveChannelException) {
+            throw IOException("listener closed", closed)
+        }
 
     /**
      * [accept], but bounded: throws [java.net.SocketTimeoutException] (an [java.io.IOException]) if
-     * no peer connects within [timeoutMs].
+     * no peer's handshake completes within [timeoutMs].
      *
      * ADR-023 Amendment A4 Finding W — the *bulk* plane needs this and the control plane must not
      * have it. A control listener legitimately waits indefinitely for its peer to appear; a bulk
      * listener is answering a `TRANSFER_OFFER` whose `bulk_token` expires after 30 s (ADR-023 §2),
      * so once that TTL has passed there is no longer any connection it could still authorise, and
      * continuing to wait only holds the one-active-transfer slot against every other transfer in
-     * both directions. Expressed as a socket-level timeout rather than a coroutine one on purpose:
-     * `ServerSocket.accept()` is a blocking call, so `withTimeout` would abandon a still-running
-     * accept on an I/O thread instead of actually ending it.
+     * both directions. Now that the blocking `ServerSocket.accept()` runs on the listener's own loop
+     * (ADR-030 §1), this is a plain coroutine timeout on the handoff — nothing is left blocked.
      */
-    suspend fun acceptWithin(timeoutMs: Int): ControlSocket {
-        serverSocket.soTimeout = timeoutMs
-        try {
-            return acceptOne(serverSocket)
-        } finally {
-            runCatching { serverSocket.soTimeout = 0 }
-        }
-    }
+    suspend fun acceptWithin(timeoutMs: Int): ControlSocket =
+        withTimeoutOrNull(timeoutMs.toLong()) { accept() }
+            ?: throw java.net.SocketTimeoutException("no connection completed its handshake within $timeoutMs ms")
 
     override fun close() {
+        val stragglers =
+            synchronized(lock) {
+                closed = true
+                inFlight.toList()
+            }
         runCatching { serverSocket.close() }
+        stragglers.forEach { runCatching { it.close() } }
+        ready.close()
+        scope.cancel()
+    }
+
+    private companion object {
+        const val UNKNOWN_ADDRESS = "unknown"
     }
 }
+
+/**
+ * Runs [block] — a blocking handshake on [socket] — and closes the socket if it has not finished
+ * within [deadlineMs] (ADR-030 §1). A blocking socket read ignores coroutine cancellation, which is
+ * why the deadline closes the socket instead of cancelling anything: the read then fails as a closed
+ * connection and [block] throws. Socket read timeouts bound one read; this bounds the whole exchange.
+ */
+internal suspend fun <T> withSocketDeadline(
+    socket: AutoCloseable,
+    deadlineMs: Long,
+    block: suspend () -> T,
+): T =
+    coroutineScope {
+        val watchdog =
+            launch(Dispatchers.IO) {
+                delay(deadlineMs)
+                runCatching { socket.close() }
+            }
+        try {
+            block()
+        } finally {
+            watchdog.cancel()
+        }
+    }

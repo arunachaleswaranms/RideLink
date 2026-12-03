@@ -235,3 +235,13 @@ no longer discarded.
 - **Both new suites fail against the unamended table.**
 
 No wire change.
+
+## Amendment A3 — 29 November 2026 — one more row: an unsolicited refusal is not a transition
+
+ADR-019's decision stands exactly as written. The trust-gate table gains one control event,
+`UnsolicitedHandshakeRefused` (ADR-012 Amendment A3): a connection that *reached* this phone was
+refused during its handshake. It maps to **no transition in any of the ten statuses** — it can neither
+open the gate nor close it, and in particular it no longer takes `PAIRING` to `DISCOVERING` the way
+this phone's own refused dial (`HandshakeRefused`, unchanged) does. `protocol/vectors/session-gate/`
+grows from 120 to 130 rows (`tools/generate_session_gate_vectors.py`); both platforms run it, and the
+row that must never exist — `Connected` implying pairing success — is still absent. Not a wire change.

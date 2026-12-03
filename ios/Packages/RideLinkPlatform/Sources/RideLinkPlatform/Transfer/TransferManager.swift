@@ -106,9 +106,21 @@ public actor TransferManager {
     /// Test-only: the port currently published, or `nil` if no listener is published at all.
     var listenerPortForTesting: UInt16? { listener?.localPort }
 
-    public init(channel: any ControlChannel, monotonicNowUs: @escaping @Sendable () -> Int64) {
+    /// ADR-023 §2's 30 s `bulk_token` TTL: how long `serve` keeps accepting for one transfer.
+    private let acceptDeadlineMs: Int64
+    /// How long a connection that passed SPKI may take to present its token (ADR-030 §5).
+    private let tokenReadDeadlineMs: Int64
+
+    public init(
+        channel: any ControlChannel,
+        monotonicNowUs: @escaping @Sendable () -> Int64,
+        acceptDeadlineMs: Int64 = 30_000, // `acceptTimeoutMs`, which a public default argument cannot name
+        tokenReadDeadlineMs: Int64 = ConnectionAdmission.bulkTokenReadDeadlineMs
+    ) {
         self.channel = channel
         self.tokenTable = BulkTokenTable(monotonicNowUs: monotonicNowUs)
+        self.acceptDeadlineMs = acceptDeadlineMs
+        self.tokenReadDeadlineMs = tokenReadDeadlineMs
     }
 
     private func acquireTransferSlot() -> Bool {
@@ -213,9 +225,18 @@ public actor TransferManager {
         await tokenTable.clear()
     }
 
-    /// Provider side: accept exactly one bulk connection, verify its SPKI and single-use token,
-    /// then stream `source`'s chunks to it. SPKI is checked **before** the token is even read
-    /// (ADR-023 §4 — two independent checks, neither standing in for the other).
+    /// Provider side: accept bulk connections until **the authorised one** arrives, verify its SPKI
+    /// and single-use token, then stream `source`'s chunks to it. SPKI is checked **before** the
+    /// token is even read (ADR-023 §4 — two independent checks, neither standing in for the other).
+    ///
+    /// **A connection that fails authorisation ends that connection, not the transfer** (SEC-005,
+    /// ADR-030 §5, ADR-023 Amendment A7). This used to accept exactly one connection, so whatever
+    /// reached the port first decided the transfer. Now each refused connection is closed and
+    /// counted, and the wait resumes — for as long as `acceptDeadlineMs` (ADR-023 §2's 30 s token
+    /// TTL) allows **and** the token could still authorise something (`BulkTokenTable
+    /// .isAuthorizable`); a superseded generation, an expiry or a consumed token ends it at once.
+    /// SPKI, the token, its single use and every chunk check are exactly as strict as before. A
+    /// connection that passes SPKI must present its token within `tokenReadDeadlineMs`.
     ///
     /// `expectedChunkCount` is the `chunk_count` the caller already promised in its
     /// `TRANSFER_OFFER` (closure-audit Amendment A4 Finding T) — this method will never write more
@@ -230,67 +251,98 @@ public actor TransferManager {
         guard acquireTransferSlot() else { return .ioError } // Finding E: one active transfer at a time
         defer { releaseTransferSlot() }
         guard let listener else { return .ioError }
-        // Amendment A4 Finding W: bounded by the bulk token's own 30 s TTL (ADR-023 §2). This bound
-        // stays, as defence in depth for the cases no cancellation ever arrives for — the peer
-        // crashed, the negotiation was simply abandoned, or the TRANSFER_CANCEL never reached us.
-        // An explicit cancel no longer waits it out: Amendment A5 ends this accept promptly by
-        // closing the listener it is parked on. Without the bound, an abandoned negotiation would
-        // hold the single `transferInProgress` gate — and the coordinator's `BulkOperationGate`
-        // above it — against every transfer in both directions until the next session boundary.
         // Amendment A5 Finding A: claim the pending accept *before* parking in it, so a
         // TRANSFER_CANCEL naming this transfer has something to act on. Set synchronously, with no
         // `await` between the claim and the accept below.
         operation = .waitingForAccept(transferId: transferId)
-        guard let socket = try? await listener.accept(timeoutMs: Self.acceptTimeoutMs) else {
-            clearOperation(transferId)
-            return .ioError
-        }
-        // Amendment A5: a cancel can land in the instant between accept() returning a connection
-        // and this claim. Promote only if this call still owns the pending accept — otherwise the
-        // operation was cancelled (or the session closed) and this connection must not be served.
-        // Belt-and-braces with the token removal `cancelActive` already did, which would fail the
-        // authorisation below anyway; this makes it structural rather than incidental.
-        guard case .waitingForAccept(let pending) = operation, pending == transferId else {
-            socket.close()
-            return .notAuthorized
-        }
-        operation = .connected(transferId: transferId, socket: socket)
-        defer {
-            socket.close()
-            clearOperation(transferId)
-        }
-
-        guard let peerSpki = socket.security?.peerIdentitySpkiSha256, peerSpki == expectedPeerSpki else {
-            return .notAuthorized
-        }
-        guard let tokenBytes = await readExactly(socket, count: Self.tokenBytes) else {
-            return .connectionLost
-        }
-        let presented = Self.hexEncode(tokenBytes)
-        guard await tokenTable.validateAndConsume(
-            transferId: transferId, presentedToken: presented, currentGeneration: currentGeneration()
-        ) else {
-            return .notAuthorized
-        }
-
-        var index: Int64 = 0
-        while let chunk = await source.nextChunk() {
-            // Closure-audit Amendment A4 Finding T: the provider already declared `chunk_count` in
-            // its TRANSFER_OFFER (PROTOCOL §8.2) — emitting more frames than that is the provider
-            // violating its own offer, and the requester's Finding K index check would (correctly)
-            // reject the whole transfer. Refuse here instead, so a `source` that outruns its
-            // declared count — a short-reading handle, or a local file that grew between the size
-            // check and the open — fails as this side's own `.ioError` rather than as the peer's
-            // `.protocolError`.
-            guard index < expectedChunkCount else { return .ioError }
-            do {
-                try await socket.writeRawBytes(BulkFraming.encodeFrame(chunkIndex: UInt32(truncatingIfNeeded: index), payload: chunk))
-            } catch {
-                return .ioError
+        let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(max(0, acceptDeadlineMs)) * 1_000_000
+        var refused = 0
+        while true {
+            let now = DispatchTime.now().uptimeNanoseconds
+            let remainingMs = now < deadline ? Int((deadline - now) / 1_000_000) : 0
+            // Amendment A4 Finding W: bounded by the bulk token's own 30 s TTL (ADR-023 §2), as
+            // defence in depth for the cases no cancellation ever arrives for. An explicit cancel
+            // does not wait it out: Amendment A5 ends this accept by closing the listener.
+            guard remainingMs > 0, let socket = try? await listener.accept(timeoutMs: max(1, remainingMs)) else {
+                // Timing out after refusing someone is reported as the refusal it was; a listener
+                // closed under us (a cancel or session end, which also clears our operation) is the
+                // I/O failure it always was. Ownership, not the clock, says which: the listener's
+                // timer and this deadline are computed separately and can differ by a millisecond.
+                var timedOut = false
+                if case .waitingForAccept(let pending) = operation, pending == transferId { timedOut = true }
+                clearOperation(transferId)
+                return refused > 0 && timedOut ? .notAuthorized : .ioError
             }
-            index += 1
+            // Amendment A5: a cancel can land in the instant between accept() returning a connection
+            // and this claim. Promote only if this call still owns the pending accept.
+            guard case .waitingForAccept(let pending) = operation, pending == transferId else {
+                socket.close()
+                return .notAuthorized
+            }
+            operation = .connected(transferId: transferId, socket: socket)
+            guard await authorise(socket, transferId: transferId, expectedPeerSpki: expectedPeerSpki, currentGeneration: currentGeneration) else {
+                socket.close()
+                refused += 1
+                refusedConnections += 1
+                // Back to waiting — unless a cancel or close ended this operation meanwhile, or
+                // nothing could be authorised any more.
+                guard case .connected(let owner, let current) = operation, owner == transferId, current === socket else {
+                    return .notAuthorized
+                }
+                operation = .waitingForAccept(transferId: transferId)
+                guard await tokenTable.isAuthorizable(transferId: transferId, currentGeneration: currentGeneration()) else {
+                    clearOperation(transferId)
+                    return .notAuthorized
+                }
+                continue
+            }
+            defer {
+                socket.close()
+                clearOperation(transferId)
+            }
+            var index: Int64 = 0
+            while let chunk = await source.nextChunk() {
+                // Closure-audit Amendment A4 Finding T: the provider already declared `chunk_count`
+                // in its TRANSFER_OFFER (PROTOCOL §8.2) — emitting more frames than that is the
+                // provider violating its own offer. Refuse here, as this side's own `.ioError`.
+                guard index < expectedChunkCount else { return .ioError }
+                do {
+                    try await socket.writeRawBytes(BulkFraming.encodeFrame(chunkIndex: UInt32(truncatingIfNeeded: index), payload: chunk))
+                } catch {
+                    return .ioError
+                }
+                index += 1
+            }
+            return .ok
         }
-        return .ok
+    }
+
+    /// Bulk connections refused by SPKI, token or token deadline — the ones that no longer end a transfer.
+    public private(set) var refusedConnections = 0
+
+    /// ADR-023 §4's two independent checks on one accepted connection: the certificate's SPKI, then
+    /// — within `tokenReadDeadlineMs` — the single-use token. A connection that fails either is the
+    /// caller's to close; the token is consumed only by the one that passes both.
+    private func authorise(
+        _ socket: ControlConnection,
+        transferId: TransferId,
+        expectedPeerSpki: SpkiHash,
+        currentGeneration: @Sendable () async -> Int64
+    ) async -> Bool {
+        guard let peerSpki = socket.security?.peerIdentitySpkiSha256, peerSpki == expectedPeerSpki else {
+            return false
+        }
+        let deadlineNs = UInt64(max(0, tokenReadDeadlineMs)) * 1_000_000
+        let watchdog = Task {
+            try? await Task.sleep(nanoseconds: deadlineNs)
+            guard !Task.isCancelled else { return }
+            socket.close() // a pending receive then completes with nothing
+        }
+        let tokenBytes = await readExactly(socket, count: Self.tokenBytes)
+        watchdog.cancel()
+        guard let tokenBytes else { return false }
+        return await tokenTable.validateAndConsume(
+            transferId: transferId, presentedToken: Self.hexEncode(tokenBytes), currentGeneration: currentGeneration())
     }
 
     /// Requester side: dial the provider's bulk port, present the token, stream chunks into `sink`.
@@ -346,7 +398,16 @@ public actor TransferManager {
                     guard received < expectedChunkCount, Int64(frame.chunkIndex) == received else {
                         return .protocolError
                     }
-                    await sink.onChunk(index: Int64(frame.chunkIndex), bytes: frame.payload)
+                    do {
+                        try await sink.onChunk(index: Int64(frame.chunkIndex), bytes: frame.payload)
+                    } catch is ChunkRefused {
+                        // SEC-012: the sink refused a chunk the offer did not entitle the provider to send.
+                        return .protocolError
+                    } catch {
+                        // A failed write — a full disk included — ends the transfer here rather than
+                        // reading, and discarding, the rest of the file.
+                        return .ioError
+                    }
                     received += 1
                 }
                 buffer = leftover

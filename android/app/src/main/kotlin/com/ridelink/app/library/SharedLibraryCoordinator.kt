@@ -16,6 +16,8 @@ import com.ridelink.core.transfer.BulkOperationGate
 import com.ridelink.core.transfer.BulkOperationOwner
 import com.ridelink.core.transfer.OperationFence
 import com.ridelink.core.transfer.ProviderSessionContext
+import com.ridelink.core.transfer.TransferAdmission
+import com.ridelink.core.transfer.TransferByteBudget
 import com.ridelink.core.transfer.TransferError
 import com.ridelink.core.transfer.TransferStatus
 import com.ridelink.data.transfer.CacheStorage
@@ -26,12 +28,14 @@ import com.ridelink.data.transfer.TransferCacheRepository
 import com.ridelink.network.control.ControlEvent
 import com.ridelink.network.manifest.ManifestSink
 import com.ridelink.network.transfer.BulkFetchOutcome
+import com.ridelink.network.transfer.ByteBudgetChunkSink
 import com.ridelink.network.transfer.ChunkSink
 import com.ridelink.network.transfer.InputStreamChunkSource
 import com.ridelink.network.transfer.TransferSink
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -135,6 +139,8 @@ class SharedLibraryCoordinator(
      *  player currently has open, if any — included in every cache-commit's `locked` set so an
      *  actively playing cache entry is never evicted out from under the player. */
     private val activeCacheHash: () -> ContentHash? = { null },
+    /** PROTOCOL §8.1 rule 6's `MANIFEST_PAGE_TIMEOUT`; a test passes a shorter one. */
+    private val manifestPageTimeoutMs: Long = MANIFEST_PAGE_TIMEOUT_MS,
 ) {
     private val _remoteEntries = MutableStateFlow<List<ManifestEntry>>(emptyList())
     val remoteEntries: StateFlow<List<ManifestEntry>> = _remoteEntries.asStateFlow()
@@ -191,6 +197,21 @@ class SharedLibraryCoordinator(
     private val servedHashes = java.util.concurrent.ConcurrentHashMap<String, ContentHash>()
 
     private var syncMachine: ManifestSyncStateMachine? = null
+
+    /**
+     * SEC-012: PROTOCOL §8.1 rule 6's deadline, which the state machine has always modelled
+     * ([ManifestSyncEvent.Timeout]) and nothing ever fired — so a peer that sent `MANIFEST_BEGIN` and
+     * then went quiet held its staging for the rest of the session. Re-armed on every frame of an open
+     * synchronisation; on expiry the staging is released. Cancelled by every way a sync ends.
+     */
+    private var manifestDeadline: Job? = null
+
+    /**
+     * SEC-012: `content_hash -> size_bytes` of the manifest entry each queued download was requested
+     * from — the size this phone agreed to receive, checked against the offer by [TransferAdmission].
+     * Guarded by [transferMutex].
+     */
+    private val expectedSizes = HashMap<String, Long>()
     private val transferMutex = Mutex()
     private val downloadQueue = ArrayDeque<ContentHash>()
     private var activeDownload: ContentHash? = null
@@ -304,6 +325,7 @@ class SharedLibraryCoordinator(
             transferMutex.withLock {
                 if (hash in downloadQueue || activeDownload == hash) return@withLock
                 downloadQueue.addLast(hash)
+                expectedSizes[hash.value] = entry.sizeBytes
                 // No operation token exists yet (one is minted in pumpQueue when this hash is
                 // actually dequeued) — a direct write is safe: nothing is "in flight" for this hash
                 // to race with, since the two guards above just proved it was neither queued nor active.
@@ -324,7 +346,10 @@ class SharedLibraryCoordinator(
      */
     fun cancelDownload(contentHash: ContentHash) {
         scope.launch {
-            transferMutex.withLock { downloadQueue.remove(contentHash) }
+            transferMutex.withLock {
+                downloadQueue.remove(contentHash)
+                if (activeDownload != contentHash) expectedSizes.remove(contentHash.value)
+            }
             if (activeDownload != contentHash) return@launch
             val transferId = pendingOfferTransferId
             transferFence.supersede()
@@ -371,6 +396,8 @@ class SharedLibraryCoordinator(
         _peerVerifiedHashes.value = emptySet()
         servedHashes.clear()
         syncMachine = null
+        manifestDeadline?.cancel()
+        manifestDeadline = null
         val hashToClear = activeDownload
         // Amendment A4 Finding V — supersede *before* closing the transport, not after. Closing
         // force-closes whatever socket the active operation is parked on, which is precisely what
@@ -395,6 +422,7 @@ class SharedLibraryCoordinator(
             activeDownloadJob = null
             transferMutex.withLock {
                 downloadQueue.clear()
+                expectedSizes.clear()
                 activeDownload = null
             }
             hashToClear?.let { hash ->
@@ -431,27 +459,35 @@ class SharedLibraryCoordinator(
             is ManifestMessage.Begin -> {
                 val machine = ManifestSyncStateMachine(0)
                 syncMachine = machine
-                machine.apply(
-                    ManifestSyncEvent.Begin(
-                        message.manifestId,
-                        message.kind,
-                        message.manifestRevision,
-                        message.baseRevision,
-                        message.totalEntries,
-                        message.totalRemoved,
-                    ),
-                )
+                val result =
+                    machine.apply(
+                        ManifestSyncEvent.Begin(
+                            message.manifestId,
+                            message.kind,
+                            message.manifestRevision,
+                            message.baseRevision,
+                            message.totalEntries,
+                            message.totalRemoved,
+                        ),
+                    )
+                // SEC-012: an announcement over the staging limit opens nothing, so nothing waits on a deadline.
+                if (result is ManifestSyncStepResult.Aborted) endManifestSync() else armManifestDeadline(machine)
             }
-            is ManifestMessage.Page ->
-                syncMachine?.apply(
-                    ManifestSyncEvent.Page(
-                        message.manifestId,
-                        message.manifestRevision,
-                        message.pageIndex,
-                        message.entries,
-                        message.removed,
-                    ),
-                )
+            is ManifestMessage.Page -> {
+                val machine = syncMachine ?: return
+                val result =
+                    machine.apply(
+                        ManifestSyncEvent.Page(
+                            message.manifestId,
+                            message.manifestRevision,
+                            message.pageIndex,
+                            message.entries,
+                            message.removed,
+                        ),
+                    )
+                // SEC-012: an aborted sync has already released its staging; nothing is left to time out.
+                if (result is ManifestSyncStepResult.Aborted) endManifestSync() else armManifestDeadline(machine)
+            }
             is ManifestMessage.End -> {
                 val result =
                     syncMachine?.apply(
@@ -468,10 +504,29 @@ class SharedLibraryCoordinator(
                     // Atomic swap, exactly ADR-013's rule: the whole catalogue replaces the old one at once.
                     _remoteEntries.value = result.entries
                 }
+                endManifestSync()
+            }
+            is ManifestMessage.Abort -> endManifestSync()
+        }
+    }
+
+    /** SEC-012: (re)starts PROTOCOL §8.1 rule 6's deadline for [machine]'s open synchronisation. */
+    private fun armManifestDeadline(machine: ManifestSyncStateMachine) {
+        manifestDeadline?.cancel()
+        manifestDeadline =
+            scope.launch {
+                delay(manifestPageTimeoutMs)
+                // Only the synchronisation that armed it: a newer BEGIN replaced [syncMachine] and its timer.
+                if (syncMachine !== machine) return@launch
+                machine.apply(ManifestSyncEvent.Timeout)
                 syncMachine = null
             }
-            is ManifestMessage.Abort -> syncMachine = null
-        }
+    }
+
+    private fun endManifestSync() {
+        syncMachine = null
+        manifestDeadline?.cancel()
+        manifestDeadline = null
     }
 
     private suspend fun serveManifestRequest(request: ManifestMessage.Request) {
@@ -541,6 +596,18 @@ class SharedLibraryCoordinator(
                 finishDownload(hash, DownloadState(TransferStatus.FAILED, error = TransferError.NOT_FOUND), opToken)
                 return
             }
+            // SEC-012 (ADR-023 Amendment A8): nothing reaches disk unless the offer matches the manifest
+            // entry this download was requested from and the file fits with the reserve to spare.
+            val expectedSize = transferMutex.withLock { expectedSizes.remove(hash.value) }
+            val admission = TransferAdmission.decide(offer.sizeBytes, expectedSize, cacheStorage.availableBytes())
+            if (!transferFence.isCurrent(opToken)) return
+            if (admission != TransferAdmission.Decision.ADMIT) {
+                // The provider is holding a token and its bulk slot for us; tell it now rather than
+                // leave both waiting out the 30 s token deadline (PROTOCOL §8.2's existing reason).
+                controlSessionManager.transfer.send(TransferMessage.Cancel(transferId, "error"))
+                finishDownload(hash, DownloadState(TransferStatus.FAILED, error = TransferAdmission.errorFor(admission)), opToken)
+                return
+            }
             val peerSpki = controlSessionManager.currentPeerSpki
             val peerHost = controlSessionManager.currentPeerHost
             if (peerSpki == null || peerHost == null) {
@@ -549,18 +616,36 @@ class SharedLibraryCoordinator(
             }
 
             setState(hash, DownloadState(TransferStatus.TRANSFERRING, totalBytes = offer.sizeBytes), opToken)
-            val stream = cacheStorage.openPartForWrite(hash)
+            // SEC-012: storage that cannot even open the `.part` (full, removed, read-only) is a terminal
+            // I/O failure, not an exception escaping this coroutine — which used to leave the download
+            // TRANSFERRING and the one-at-a-time queue wedged behind it.
+            val stream =
+                try {
+                    cacheStorage.openPartForWrite(hash)
+                } catch (
+                    @Suppress("SwallowedException") failed: java.io.IOException,
+                ) {
+                    cacheStorage.deletePart(hash)
+                    controlSessionManager.transfer.send(TransferMessage.Cancel(transferId, "error"))
+                    finishDownload(hash, DownloadState(TransferStatus.FAILED, error = TransferError.IO_ERROR), opToken)
+                    return
+                }
             var received = 0L
             val outcome =
                 try {
+                    // SEC-012: exactly `size_bytes` may reach the `.part`; a chunk past it is refused
+                    // before it is written and the transfer ends as a protocol error.
                     val sink =
-                        ChunkSink { _, bytes ->
-                            cacheStorage.appendChunk(stream, bytes)
-                            received += bytes.size
-                            val progress =
-                                DownloadState(TransferStatus.TRANSFERRING, bytesReceived = received, totalBytes = offer.sizeBytes)
-                            setState(hash, progress, opToken)
-                        }
+                        ByteBudgetChunkSink(
+                            TransferByteBudget(offer.sizeBytes),
+                            ChunkSink { _, bytes ->
+                                cacheStorage.appendChunk(stream, bytes)
+                                received += bytes.size
+                                val progress =
+                                    DownloadState(TransferStatus.TRANSFERRING, bytesReceived = received, totalBytes = offer.sizeBytes)
+                                setState(hash, progress, opToken)
+                            },
+                        )
                     bulkTransport.fetch(
                         transferId,
                         peerHost,
@@ -893,6 +978,9 @@ class SharedLibraryCoordinator(
 
     private companion object {
         const val NEGOTIATION_TIMEOUT_MS = 10_000L
+
+        /** PROTOCOL §8.1 rule 6: 10 s between consecutive frames of an open synchronisation. */
+        const val MANIFEST_PAGE_TIMEOUT_MS = 10_000L
         const val CHUNK_SIZE_BYTES = 65_536L
     }
 }

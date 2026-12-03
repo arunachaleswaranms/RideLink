@@ -93,8 +93,17 @@ public enum ControlEvent: Sendable {
     case pairingSucceeded(peer: TrustedPeer)
     /// Pairing ended without a pin being written. The value is a PROTOCOL §4.6 code.
     case pairingFailed(code: String)
-    /// The handshake was refused. `pin_mismatch` is the serious one (ADR-012).
+    /// **This phone's own dial** was refused during its handshake — by the peer, or by this phone's
+    /// own pin check or admission rules. `pin_mismatch` is the serious one (ADR-012). The user's own
+    /// attempt failed, so it ends `.pairing` (`SessionGate`) and is always a security-alert candidate.
     case handshakeRefused(code: String)
+    /// A connection that **reached** this phone was refused during its handshake (ADR-012 Amendment
+    /// A3). Any host on the Wi-Fi can cause one, so it never changes session state — `SessionGate`
+    /// maps it to no transition in every status — and the coordinator shows at most one alert per
+    /// class per discovery session (`SecurityAlertGate`). A `pin_mismatch` here is still a
+    /// trusted-identity warning, and has a class of its own so that a stranger's refusals can never
+    /// use up its alert.
+    case unsolicitedHandshakeRefused(code: String)
 }
 
 /// Top-level control-plane orchestrator: binds the listener, accepts inbound and dials outbound
@@ -111,6 +120,7 @@ public actor ControlSessionManager {
     /// PROTOCOL §1's 6 s silence rule, applied to the `HELLO` exchange that precedes the keepalive.
     public static let helloExchangeTimeoutMs: Int64 = keepaliveLostThresholdUs / 1_000
     private let helloExchangeTimeoutNs: UInt64
+    private let pairingDeadlineNs: UInt64
     private static let clockBurstSampleCount = 11 // ARCHITECTURE §7.1
     private static let clockBurstSpacingNs: UInt64 = 50_000_000 // ARCHITECTURE §7.1 "~50ms apart"
     private static let clockResyncIntervalNs: UInt64 = 10_000_000_000 // ARCHITECTURE §7.1 "every 10s thereafter"
@@ -174,6 +184,10 @@ public actor ControlSessionManager {
     /// called from completing *after* teardown (this session's brief §9/§10) — no per-candidate
     /// task is individually cancelled, so this is the backstop.
     private var isShutDown = false
+    /// SEC-007: the user forgot the peer that owns this listening lifetime. The lifetime is ending, so
+    /// nothing more may be promoted in it — in particular not the forgotten phone, which would now
+    /// arrive as an unknown identity. A new listening lifetime clears it.
+    private var lifetimeRevoked = false
     /// The surviving connection's facts, held between promotion and the moment the trust gate lets
     /// it become an authenticated session. Non-nil exactly while a promoted connection is still
     /// *unauthenticated* — which, for an unknown peer, is the whole of PROTOCOL §4.5 pairing.
@@ -251,7 +265,50 @@ public actor ControlSessionManager {
         let remotePeerId: PeerId
         let sessionId: SessionId
         let isLocalLeader: Bool
+        let identity: DuplicateConnectionArbiter.Key
     }
+
+    // MARK: - ADR-030 admission state (SEC-002, SEC-003)
+
+    /// The `HELLO`-stage bound on inbound candidates, so a host that completes TLS quickly cannot
+    /// stack unbounded 6 s `HELLO` waits behind the listener's own bound (ADR-030 §1).
+    private var candidateAdmission = HandshakeAdmission()
+    /// PROTOCOL §4.5's "3 pairing attempts per minute per remote address" (ADR-030 §2).
+    private var pairingLimiter = PairingAttemptLimiter()
+    /// Every connection between accept/dial and promotion — the set `shutdown()` closes, because
+    /// nothing else would until its 6 s `HELLO` deadline (SEC-003).
+    private var candidates: [ObjectIdentifier: ControlConnection] = [:]
+    /// The identity of the first peer that passed the trust gate in this listening lifetime (ADR-030
+    /// §2). Once set, this lifetime is that peer's: every later connection — the reconnect after a
+    /// Wi-Fi drop included — must present the same `peer_id` *and* SPKI and be trusted by its stored
+    /// pin, so no stranger can be offered pairing, or take the slot, while the real peer reconnects.
+    /// Nil between `startListening` and that first authentication — the user's own pairing window.
+    private var expectedPeer: DuplicateConnectionArbiter.Key?
+    /// The identity `activeSocket` presented. Written with `activeSocket`.
+    private var activeIdentity: DuplicateConnectionArbiter.Key?
+    /// Whether `activeSocket` was promoted for PROTOCOL §4.5 pairing — the only slot a trusted peer
+    /// may preempt (ADR-030 §3). Recorded explicitly rather than inferred from "not yet
+    /// authenticated", mirroring Android, where a trusted promotion is activated just after the
+    /// decision's lock is released.
+    private var activeIsPairing = false
+    /// PROTOCOL §4.5's pre-authentication deadline for the pairing on screen (ADR-030 §3).
+    private var pairingDeadlineTask: Task<Void, Never>?
+    /// Unproductive frames the active, still-unauthenticated connection has sent (ADR-030 §4).
+    private var preAuthBudget = PreAuthenticationFrameBudget()
+    /// Candidates refused by ADR-030 admission — a count, never a user-visible alert.
+    public private(set) var refusedCandidates = 0
+    /// The user's explicit "Pair a new phone" (ADR-030 Amendment A2). While a trusted peer is stored,
+    /// this is the only way an unknown identity is ever offered the six digits. Closed by a successful
+    /// or failed pairing, by any authentication, by `closePairingMode()`, by its own window, and by
+    /// every listening-lifetime boundary — so restarting discovery never opens it.
+    private var pairingMode: PairingModeWindow
+    private let pairingModeWindowNs: UInt64
+    /// Shuts the published pairing mode when its window elapses; the admission check also expires it
+    /// by itself, so a missed timer can make the UI stale but never keep the window open.
+    private var pairingModeExpiryTask: Task<Void, Never>?
+    /// Whether the explicit pairing mode is open, as last published to the coordinator.
+    public private(set) var pairingModeOpen = false
+    private var onPairingModeChanged: (@Sendable (Bool) -> Void)?
 
     /// The `VOICE_*` half of the control plane (PROTOCOL §7): the signal sink, the outbound transport,
     /// and the refusal counters.
@@ -467,6 +524,10 @@ public actor ControlSessionManager {
         randomFraction: @escaping @Sendable () -> Double = { Double.random(in: -1...1) },
         /// How long a candidate may take to complete `HELLO`/`HELLO_ACK`; see `handleCandidate`.
         helloExchangeTimeoutMs: Int64 = ControlSessionManager.helloExchangeTimeoutMs,
+        /// How long a promoted, unauthenticated connection may sit in PROTOCOL §4.5 pairing (ADR-030 §3).
+        pairingDeadlineMs: Int64 = ConnectionAdmission.pairingDeadlineMs,
+        /// How long the user's explicit "Pair a new phone" stays open (ADR-030 Amendment A2).
+        pairingModeWindowMs: Int64 = ConnectionAdmission.pairingModeWindowMs,
         /// How `ReconnectController`'s ladder waits between attempts. Production passes nothing and
         /// gets a real sleep; a test that must watch a whole 120 s budget play out supplies a faster one.
         reconnectDelayMs: (@Sendable (Int64) async -> Void)? = nil,
@@ -476,6 +537,9 @@ public actor ControlSessionManager {
     ) {
         self.reconnectExhaustionHook = reconnectExhaustionHook ?? {}
         self.helloExchangeTimeoutNs = UInt64(max(0, helloExchangeTimeoutMs)) * 1_000_000
+        self.pairingDeadlineNs = UInt64(max(0, pairingDeadlineMs)) * 1_000_000
+        self.pairingModeWindowNs = UInt64(max(1, pairingModeWindowMs)) * 1_000_000
+        self.pairingMode = PairingModeWindow(windowUs: max(1, pairingModeWindowMs) * 1_000)
         self.localPeerId = localPeerId
         self.channel = channel
         self.trustedPeers = trustedPeers
@@ -507,6 +571,12 @@ public actor ControlSessionManager {
     /// `promote` would keep refusing every connection this new session ever completes.
     public func startListening(local: LocalHandshakeIdentity) async throws -> UInt16 {
         isShutDown = false
+        lifetimeRevoked = false
+        // A new listening lifetime is a new discovery session: the user's own pairing window
+        // reopens, and nothing pinned by the previous session's peer carries over (ADR-030 §2). The
+        // explicit pairing mode is closed, not opened: only the user's own action opens it (A2).
+        expectedPeer = nil
+        endPairingMode()
         localIdentity = local
         // A **whole** fresh diagnostics row, not an edit of the previous session's: `shutdown()` leaves
         // `.ended` behind, and carrying it forward made a brand-new session report the *previous* one's
@@ -522,18 +592,43 @@ public actor ControlSessionManager {
             while !Task.isCancelled {
                 let socket: ControlConnection
                 do {
+                    // A connection whose TLS handshake failed never reaches here: the listener closes
+                    // it and keeps serving the next peer (STATUS §4 problem 110, ADR-030 §1).
                     socket = try await bound.accept()
-                } catch is ControlCandidateRejected {
-                    // One inbound connection failed its TLS handshake and is already closed; the
-                    // next peer must still be served (STATUS §4 problem 110).
-                    continue
                 } catch {
                     return // the listener itself is gone
                 }
-                Task { await self.handleCandidate(socket: socket, local: local) }
+                self.admitInbound(socket, local: local)
             }
         }
         return bound.localPort
+    }
+
+    /// ADR-030 §1 again, one stage later: the listener bounds TLS handshakes, and this bounds the
+    /// `HELLO` exchanges and grace periods behind them.
+    private func admitInbound(_ socket: ControlConnection, local: LocalHandshakeIdentity) {
+        let address = socket.remoteHost
+        guard trackCandidate(socket, address: address) else {
+            refusedCandidates += 1
+            socket.close()
+            return
+        }
+        Task {
+            await self.handleCandidate(socket: socket, local: local, admittedAddress: address)
+            self.untrackCandidate(socket)
+        }
+    }
+
+    /// - Parameter address: nil for an outbound dial, which is ours and is never admission-limited.
+    private func trackCandidate(_ socket: ControlConnection, address: String?) -> Bool {
+        guard !isShutDown else { return false }
+        if let address, !candidateAdmission.tryAdmit(address) { return false }
+        candidates[ObjectIdentifier(socket)] = socket
+        return true
+    }
+
+    private func untrackCandidate(_ socket: ControlConnection) {
+        candidates[ObjectIdentifier(socket)] = nil
     }
 
     /// Exposes the bound listener so `Discovery` can attach Bonjour advertising to the same
@@ -562,17 +657,47 @@ public actor ControlSessionManager {
     /// **no `ControlEvent` is emitted here**. This is what `ReconnectController`'s ladder calls
     /// (`beginReconnect` below), so a failed attempt simply advances the same ladder rather than
     /// triggering another `.linkLost` -> `beginReconnect` cycle.
-    private func attemptConnection(host: String, port: UInt16, local: LocalHandshakeIdentity) async -> Bool {
+    private func attemptConnection(
+        host: String, port: UInt16, local: LocalHandshakeIdentity, requireAuthenticated: Bool = false
+    ) async -> Bool {
+        // A reconnect that the peer's own inbound connection has already completed needs no dial.
+        if requireAuthenticated, authenticated { return true }
         guard let socket = try? await channel.connect(host: host, port: port) else {
             return false
         }
-        await handleCandidate(socket: socket, local: local)
-        return hasActiveSocket()
+        guard trackCandidate(socket, address: nil) else {
+            socket.close()
+            return false
+        }
+        await handleCandidate(socket: socket, local: local, admittedAddress: nil)
+        untrackCandidate(socket)
+        // SEC-002: a reconnect succeeds only when a session has passed the trust gate again — and
+        // since ADR-030 §2 pins this lifetime to its first peer, only that peer can pass it. A socket
+        // that merely occupies the slot (a stranger mid-pairing, before the fix) is not a reconnect.
+        // The first, top-level dial keeps its old meaning — "something now holds the slot" — because
+        // a first meeting is legitimately unauthenticated until two people compare six digits.
+        return requireAuthenticated ? authenticated : hasActiveSocket()
     }
 
-    private func handleCandidate(socket: ControlConnection, local: LocalHandshakeIdentity) async {
+    /// - Parameter admittedAddress: the inbound candidate's slot in the `HELLO`-stage bound, released
+    ///   exactly once — as soon as `HELLO` has finished (or this returns before it), not when the
+    ///   candidate is finally promoted or closed. The 300 ms duplicate-resolution grace after `HELLO`
+    ///   is bounded by the arbiter itself (at most 8 identities, one connection per direction each),
+    ///   and holding the slot through it made back-to-back reconnects refuse the peer's fresh
+    ///   connection while its previous one was still in grace.
+    private func handleCandidate(socket: ControlConnection, local: LocalHandshakeIdentity, admittedAddress: String?) async {
+        var admission = admittedAddress
+        func releaseAdmission() {
+            if let address = admission { candidateAdmission.release(address) }
+            admission = nil
+        }
+        defer { releaseAdmission() }
         localIdentity = local
-        if activeSocket != nil {
+        // PROTOCOL §4.2: a connection arriving while the session is CONNECTED is refused before any
+        // HELLO processing. While the slot holds only an *unauthenticated* pairing, the newcomer's
+        // identity is exactly what decides whether it may take the slot (ADR-030 §3), so its HELLO
+        // runs and `promote` decides.
+        if authenticated {
             await rejectAsAlreadyActive(socket)
             return
         }
@@ -586,7 +711,7 @@ public actor ControlSessionManager {
         // sat in RECONNECTING forever and never reached DISCONNECTED. PROTOCOL §1's 6 s silence rule
         // now applies here too. Cancelling the connection completes the pending receive, so the
         // handshake returns `.connectionClosed`. It bounds HELLO only — PROTOCOL §4.5's pairing wait
-        // is deliberately unbounded and runs later, in the read loop. The watchdog is cancelled and
+        // runs later, in the read loop, under its own 120 s deadline (ADR-030 §3). The watchdog is cancelled and
         // joined on every path; its result says whether it fired, even after a success.
         let deadlineNs = helloExchangeTimeoutNs
         let watchdog = Task<Bool, Never> {
@@ -613,20 +738,129 @@ public actor ControlSessionManager {
         }
         watchdog.cancel()
         if await watchdog.value { outcome = .connectionClosed }
+        releaseAdmission() // the `HELLO` stage is over
 
         switch outcome {
         case .success:
-            await resolveCandidate(DuplicateConnectionArbiter.Candidate(socket: socket, outcome: outcome))
+            let candidate = DuplicateConnectionArbiter.Candidate(socket: socket, outcome: outcome)
+            // ADR-030 §2 (the lifetime's owner) and Amendment A2 (an unknown identity while a trusted
+            // peer is stored needs the user's explicit pairing mode), both before the candidate may
+            // take part in duplicate resolution at all.
+            if isExpectedPeer(candidate), permitsPairing(candidate, pairingIdentity: activeIsPairing ? activeIdentity : nil) {
+                await resolveCandidate(candidate)
+            } else {
+                refuseQuietly(socket, code: errorCodeUntrustedPeer)
+            }
         case .rejected(let code):
-            await refuse(socket, code: code)
+            // ADR-012 Amendment A3: who asked decides what a refusal means. This phone's own dial
+            // being refused is the user's attempt failing — surfaced as before, and it ends PAIRING.
+            // A connection that merely reached this phone is something any host on the Wi-Fi can
+            // cause as often as it likes, in any state (during a pairing, ADR-030 Amendment A1's
+            // case, included): it is refused and reported as unsolicited, which never moves the
+            // session and is alerted at most once per class per discovery session.
+            if socket.isInitiator {
+                await refuse(socket, code: code)
+            } else {
+                refuseUnsolicited(socket, code: code)
+            }
         case .connectionClosed:
             socket.close()
         }
     }
 
+    /// A handshake refusal of a connection that **reached** this phone (ADR-012 Amendment A3): the
+    /// peer is told why and the connection closed and counted, and it is reported as unsolicited —
+    /// which never moves the session and is alerted at most once per class per discovery session.
+    private func refuseUnsolicited(_ socket: ControlConnection, code: String) {
+        refusedCandidates += 1
+        let error = ControlMessages.error(
+            localPeerId: localPeerId, sessionId: SessionId("n/a"), seq: seqCounter.nextSeq(),
+            sentAtMonoUs: monotonicNowUs(), code: code, message: "handshake refused", fatal: true)
+        Task {
+            try? await socket.writeFrame(error)
+            socket.close()
+        }
+        emit(.unsolicitedHandshakeRefused(code: code))
+    }
+
+    /// ADR-030 Amendment A2: may `candidate` be offered the six digits? Only an identity with **no**
+    /// stored pin is ever asked — a trusted peer is not pairing, and a `pin_mismatch` never reached
+    /// here — and the answer is yes when no trusted peer is stored (a first meeting, unchanged) or
+    /// the user's explicit pairing mode is open. `pairingIdentity` is the identity whose pairing
+    /// already holds the slot: its own duplicate connection is resolved as a duplicate, never refused
+    /// here, however long that pairing outlives the window that admitted it.
+    private func permitsPairing(
+        _ candidate: DuplicateConnectionArbiter.Candidate, pairingIdentity: DuplicateConnectionArbiter.Key?
+    ) -> Bool {
+        guard case .success(_, _, _, _, _, .pairingRequired) = candidate.outcome else { return true }
+        return permitsPairing(candidate, pairingRequired: true, pairingIdentity: pairingIdentity)
+    }
+
+    /// The same rule, for a pin verdict `promote` re-proved rather than the handshake's.
+    private func permitsPairing(
+        _ candidate: DuplicateConnectionArbiter.Candidate,
+        pairingRequired: Bool,
+        pairingIdentity: DuplicateConnectionArbiter.Key?
+    ) -> Bool {
+        guard pairingRequired else { return true }
+        if let pairingIdentity, candidate.key == pairingIdentity { return true }
+        return PairingPermission.permitsPairing(
+            trustedPeerStored: !trustedPeers.all().isEmpty,
+            pairingModeOpen: pairingMode.isOpen(nowUs: monotonicNowUs()))
+    }
+
+    /// The user's explicit "Pair a new phone" (ADR-030 Amendment A2): while a trusted peer is stored,
+    /// this is what lets an unknown identity be offered the six digits, for at most one pairing and
+    /// at most the pairing-mode window. Refused — false, nothing opened — when no listening lifetime
+    /// is running, or when this lifetime already belongs to an authenticated peer (ADR-030 §2), which
+    /// no pairing mode overrides. It never touches a stored pin.
+    @discardableResult
+    public func openPairingMode() -> Bool {
+        guard listener != nil, !isShutDown, !authenticated, expectedPeer == nil else { return false }
+        pairingMode.open(nowUs: monotonicNowUs())
+        let deadline = pairingMode.deadlineUs
+        publishPairingMode(true)
+        pairingModeExpiryTask?.cancel()
+        let windowNs = pairingModeWindowNs
+        pairingModeExpiryTask = Task {
+            try? await Task.sleep(nanoseconds: windowNs)
+            guard !Task.isCancelled else { return }
+            // A later re-open restarted the window; only the expiry it armed may close it.
+            self.expirePairingMode(armedFor: deadline)
+        }
+        return true
+    }
+
+    /// The user cancelling pairing mode. An already admitted pairing finishes, or is rejected, on its
+    /// own prompt.
+    public func closePairingMode() { endPairingMode() }
+
+    public func setOnPairingModeChanged(_ handler: @escaping @Sendable (Bool) -> Void) {
+        onPairingModeChanged = handler
+    }
+
+    private func expirePairingMode(armedFor deadline: Int64?) {
+        if pairingMode.deadlineUs == deadline { endPairingMode() }
+    }
+
+    private func endPairingMode() {
+        pairingMode.close()
+        pairingModeExpiryTask?.cancel()
+        pairingModeExpiryTask = nil
+        publishPairingMode(false)
+    }
+
+    private func publishPairingMode(_ open: Bool) {
+        guard pairingModeOpen != open else { return }
+        pairingModeOpen = open
+        onPairingModeChanged?(open)
+    }
+
     /// Tells the peer why before closing, then surfaces it. `pin_mismatch` in particular must reach
     /// the user as a security warning rather than vanishing into a reconnect loop (ADR-012), which
-    /// is why this emits an event instead of only closing the connection.
+    /// is why this emits an event instead of only closing the connection. Since ADR-012 Amendment A3
+    /// it is used for this phone's own dial only; a connection that reached this phone is refused by
+    /// `refuseUnsolicited`.
     private func refuse(_ socket: ControlConnection, code: String) async {
         try? await socket.writeFrame(
             ControlMessages.error(
@@ -643,9 +877,21 @@ public actor ControlSessionManager {
         emit(.handshakeRefused(code: code))
     }
 
+    /// ADR-030 §2: once this listening lifetime has authenticated a peer, it belongs to that peer —
+    /// same `peer_id`, same SPKI, and still trusted by its stored pin. Before that, any identity may
+    /// proceed to duplicate resolution and the pin decision, exactly as a first meeting always has.
+    private func isExpectedPeer(_ candidate: DuplicateConnectionArbiter.Candidate) -> Bool {
+        guard let expected = expectedPeer else { return true }
+        guard case .success(_, _, _, _, _, .trusted) = candidate.outcome else { return false }
+        return candidate.key == expected
+    }
+
     private func resolveCandidate(_ candidate: DuplicateConnectionArbiter.Candidate) async {
         switch await arbiter.register(candidate) {
-        case .awaitingRival(let registered):
+        case .awaitingRival(let registered, let displaced):
+            // SEC-003: a newer candidate from the same identity displaces an older one, which is
+            // closed here rather than left open with nobody holding it.
+            if let displaced { closeLoser(displaced) }
             try? await Task.sleep(nanoseconds: DuplicateConnectionArbiter.gracePeriodNs)
             if let lone = await arbiter.finalizeIfStillLone(registered) {
                 await promote(lone)
@@ -653,9 +899,30 @@ public actor ControlSessionManager {
         case .survivor(let winner, let loser):
             if let loser { closeLoser(loser) }
             await promote(winner)
-        case .tieRetry:
-            candidate.socket.close()
+        case .tieRetry(_, let toClose):
+            // Both sockets in the tie, not just this one: the rival's would otherwise be left open.
+            toClose.forEach { $0.socket.close() }
+        case .refused:
+            refusedCandidates += 1
+            await rejectAsAlreadyActive(candidate.socket)
         }
+    }
+
+    /// Refuses an *admission* (ADR-030), as opposed to a handshake: the connection is told why and
+    /// closed, and counted — but no `ControlEvent` is raised for one that reached us, because a host
+    /// on the Wi-Fi must not be able to put a security alert on the rider's screen, or move the
+    /// session FSM, as often as it likes. Our **own** dial being refused is the user's attempt
+    /// failing, and that is surfaced like any other refused handshake.
+    private func refuseQuietly(_ socket: ControlConnection, code: String) {
+        refusedCandidates += 1
+        let error = ControlMessages.error(
+            localPeerId: localPeerId, sessionId: SessionId("n/a"), seq: seqCounter.nextSeq(),
+            sentAtMonoUs: monotonicNowUs(), code: code, message: "connection refused", fatal: true)
+        Task {
+            try? await socket.writeFrame(error)
+            socket.close()
+        }
+        if socket.isInitiator { emit(.handshakeRefused(code: code)) }
     }
 
     private func rejectAsAlreadyActive(_ socket: ControlConnection) async {
@@ -685,15 +952,109 @@ public actor ControlSessionManager {
         emit(.duplicateConnectionClosed)
     }
 
+    /// What `promote` decided about one surviving candidate (ADR-030 §3).
+    private enum Admission {
+        case taken
+        /// The slot held an unauthenticated pairing; the trusted newcomer took it.
+        case preempted(ControlConnection)
+        case duplicate
+        case alreadyActive
+        case untrusted
+        case rateLimited
+        /// The stored pin was replaced since the handshake read it: refused as the handshake would have been.
+        case pinRefused(String)
+    }
+
     private func promote(_ candidate: DuplicateConnectionArbiter.Candidate) async {
-        guard case .success(let remotePeerId, _, let sessionId, let leaderPeerId, let peerSpki, let pinDecision) =
+        guard case .success(let remotePeerId, _, let sessionId, let leaderPeerId, let peerSpki, let handshakePin) =
             candidate.outcome else { return }
         guard !isShutDown else {
             candidate.socket.close()
             return
         }
-        if activeSocket != nil {
+        let identity = candidate.key
+        // Decided and applied with no suspension in between: this actor is re-entrant across `await`,
+        // and nothing below suspends before a trusted connection reaches `activateAuthenticatedSession`.
+        //
+        // The pin verdict that applies **now** (ADR-012 Amendments A1, A4 and A10; STATUS §4 problem 126,
+        // SEC-007). The handshake read it during `HELLO`, and duplicate resolution's grace period has passed
+        // since; a *Forget peer* that landed in between must win. So a `.trusted` verdict is asked again
+        // (`PeerTrust.recheck`): still pinned is `.trusted`; a pin since forgotten makes this an unknown
+        // identity (`.pairingRequired`), admitted to the six digits only where ADR-030 Amendment A2 would
+        // admit any unknown identity and refused `untrusted_peer` otherwise; a pin since *replaced* is
+        // refused `pin_mismatch`, never re-paired (ADR-012). `forgetTrustedPeer` is isolated to this actor,
+        // so a forget is either before this read or after the activation — which only a live session can
+        // contain, and the coordinator refuses to forget a live session's peer, across the hop to this actor
+        // too, because the write needs a `ForgetPeerAdmission` that a session start has not spent
+        // (ADR-012 Amendment A2). This one verdict decides both admission and what the promoted connection
+        // does, so the two cannot disagree. Mirrors Android's `CandidateGate.currentPinDecision`.
+        let pinDecision: PinDecision
+        if case .trusted = handshakePin {
+            pinDecision = PeerTrust.recheck(
+                storedPin: trustedPeers.byPeerId(remotePeerId)?.identitySpkiSha256, presentedSpki: peerSpki)
+        } else {
+            pinDecision = handshakePin
+        }
+        var pairingRequired = false
+        if case .pairingRequired = pinDecision { pairingRequired = true }
+        let admission: Admission
+        if lifetimeRevoked {
+            // SEC-007: nothing more is promoted in a lifetime whose owner the user forgot.
+            admission = .untrusted
+        } else if case .refused(let code) = pinDecision {
+            admission = .pinRefused(code)
+        } else if let expected = expectedPeer, expected != identity || pairingRequired {
+            // The lifetime was pinned while this candidate sat in its grace period — or is pinned to this very
+            // identity, which then must still hold its stored pin (ADR-030 §2).
+            admission = .untrusted
+        } else if let active = activeSocket {
+            if activeIdentity == identity {
+                // The same identity already holds the slot — authenticated or pairing: a duplicate
+                // (PROTOCOL §4.2).
+                admission = .duplicate
+            } else if activeIsPairing, !pairingRequired {
+                // SEC-002: the slot holds a pairing nobody has confirmed. A peer whose stored pin
+                // matched takes it — a stranger's six digits must never lock the real peer out.
+                admission = .preempted(active)
+            } else {
+                // An authenticated session is never displaced; a second unknown identity waits.
+                admission = .alreadyActive
+            }
+        } else if !permitsPairing(candidate, pairingRequired: pairingRequired, pairingIdentity: nil) {
+            // ADR-030 Amendment A2, re-proved here because the pairing mode can close during this
+            // candidate's grace period. Before the rate limit: a refusal is not an attempt.
+            admission = .untrusted
+        } else if pairingRequired, !pairingLimiter.tryBegin(address: candidate.socket.remoteHost, nowUs: monotonicNowUs()) {
+            admission = .rateLimited
+        } else {
+            admission = .taken
+        }
+        switch admission {
+        case .taken:
+            break
+        case .preempted(let victim):
+            retirePreemptedPairing(victim)
+        case .duplicate:
             closeLoser(candidate)
+            return
+        case .alreadyActive:
+            refusedCandidates += 1
+            await rejectAsAlreadyActive(candidate.socket)
+            return
+        case .untrusted:
+            refuseQuietly(candidate.socket, code: errorCodeUntrustedPeer)
+            return
+        case .rateLimited:
+            refuseQuietly(candidate.socket, code: errorCodePairingRateLimited)
+            return
+        case .pinRefused(let code):
+            // Exactly as a handshake refusal: this phone's own dial failing is surfaced; a connection that
+            // reached this phone is reported as unsolicited (ADR-012 Amendment A3), `pin_mismatch` its own class.
+            if candidate.socket.isInitiator {
+                refuseQuietly(candidate.socket, code: code)
+            } else {
+                refuseUnsolicited(candidate.socket, code: code)
+            }
             return
         }
         activeSocket = candidate.socket
@@ -704,16 +1065,24 @@ public actor ControlSessionManager {
         // next link loss with no budget at all. Synchronous and adjacent to the ownership change —
         // no `await` between them — so a pending exhaustion is ordered against it
         // (`commitReconnectExhaustion`).
-        reconnectController.connectionPromoted()
+        //
+        // It does **not** refill the budget: promotion is not authentication, and a slot taken by a
+        // pairing nobody confirms must not refill the ladder (SEC-002, CLAUDE.md rule 30). The refill is
+        // `activateAuthenticatedSession`'s `reset()`.
+        reconnectController.connectionPromoted(refillBudget: false)
+        activeIdentity = identity
+        activeIsPairing = pairingRequired
         activeSessionId = sessionId
         endedDeliberately = false
         clockTracker.reset()
         authenticatedConnection = nil
         lastPongAtMonoUs = monotonicNowUs()
+        preAuthBudget = PreAuthenticationFrameBudget()
 
         let isLeader = leaderPeerId.value == localPeerId.value
         pendingActivation = PendingActivation(
-            socket: candidate.socket, remotePeerId: remotePeerId, sessionId: sessionId, isLocalLeader: isLeader)
+            socket: candidate.socket, remotePeerId: remotePeerId, sessionId: sessionId, isLocalLeader: isLeader,
+            identity: identity)
         updateDiagnostics {
             $0.transportLabel = self.channel.transportLabel
             // Deliberately `.connecting`, not `.connected`: the socket is up and the peer is
@@ -726,30 +1095,7 @@ public actor ControlSessionManager {
             $0.negotiatedProtocol = candidate.socket.security?.negotiatedProtocolDescription
         }
 
-        // ADR-012 Amendment A1 (STATUS §4 problem 126): a `.trusted` verdict was read from the store
-        // during the HELLO exchange, and duplicate resolution's grace period — and the `await`s above —
-        // have passed since. A *Forget peer* that landed in between must win, so the pin is asked again
-        // here, after the last suspension, and the trusted path then runs to
-        // `activateAuthenticatedSession` without another one. `forgetTrustedPeer` is isolated to this
-        // actor, so a forget is either before this check (and the peer gets PROTOCOL §4.5's code
-        // instead of a silent connect) or after the activation (which only a live session can contain,
-        // and the coordinator refuses to forget a live session's peer — across the hop to this actor
-        // too, because the write needs a `ForgetPeerAdmission` that a session start has not spent,
-        // ADR-012 Amendment A2).
-        let decision: PinDecision
-        if case .trusted = pinDecision {
-            decision = PeerTrust.recheck(
-                storedPin: trustedPeers.byPeerId(remotePeerId)?.identitySpkiSha256, presentedSpki: peerSpki)
-        } else {
-            decision = pinDecision
-        }
-
-        switch decision {
-        case .trusted:
-            startTransportLoops(socket: candidate.socket, sessionId: sessionId)
-            emit(.peerTrusted(remotePeerId: remotePeerId))
-            activateAuthenticatedSession()
-        case .pairingRequired:
+        if pairingRequired {
             // PROTOCOL §4.5: pairing runs only on the surviving connection, so this is decided here —
             // after duplicate resolution — and never in the handshake itself. That is what guarantees
             // exactly one six-digit code is ever displayed, even on a simultaneous first meeting.
@@ -761,10 +1107,11 @@ public actor ControlSessionManager {
             // connection. There is nothing left to run loops over.
             guard activeSocket === candidate.socket else { return }
             startTransportLoops(socket: candidate.socket, sessionId: sessionId)
-        case .refused(let code):
-            // Only the re-check can produce this: the pin was replaced between the handshake and now.
-            // Refused exactly as the handshake would have refused it — never re-paired (ADR-012).
-            await failPairing(socket: candidate.socket, code: code)
+        } else {
+            // `.trusted`, re-proved above with no suspension since.
+            startTransportLoops(socket: candidate.socket, sessionId: sessionId)
+            emit(.peerTrusted(remotePeerId: remotePeerId))
+            activateAuthenticatedSession()
         }
     }
 
@@ -790,12 +1137,39 @@ public actor ControlSessionManager {
     ///
     /// The coordinator's policy read happens on the main actor, before the hop to this actor, so the
     /// write also needs `admission` (ADR-012 Amendment A2): it runs only if no session has begun since
-    /// the forget was admitted in `.idle`. Returns false, with nothing changed, when one has.
+    /// the forget was admitted in `.idle`. Returns nil, with nothing changed, when one has.
     ///
-    /// Throws when the store could not make the removal durable; the peer is then still trusted, and
-    /// the caller must say so rather than report success.
-    public func forgetTrustedPeer(_ peerId: PeerId, admittedBy admission: ForgetPeerAdmission) throws -> Bool {
-        try admission.perform { try trustedPeers.forget(peerId) }
+    /// Otherwise returns the store's `ForgetOutcome` (SEC-007, ADR-012 Amendments A4 and A10): the pin
+    /// leaves what this process trusts first and unconditionally, and `.notPersisted` says storage did
+    /// not follow — the peer is untrusted now but may be trusted again after a restart, and the caller
+    /// must say so rather than report success; calling this again retries the write.
+    public func forgetTrustedPeer(_ peerId: PeerId, admittedBy admission: ForgetPeerAdmission) -> ForgetOutcome? {
+        var outcome: ForgetOutcome?
+        _ = admission.perform { outcome = trustedPeers.forget(peerId) }
+        return outcome
+    }
+
+    /// Ends the unauthenticated pairing a trusted peer has just displaced (ADR-030 §3). Silently, as
+    /// far as the session FSM is concerned: no `.pairingFailed`, because the session is not leaving
+    /// `PAIRING` for `DISCOVERING` — it is about to pass the trust gate through `.peerTrusted`. The
+    /// displaced connection is told why and closed; its read loop then ends on a connection that is
+    /// no longer the active one, which `endConnection` ignores.
+    private func retirePreemptedPairing(_ victim: ControlConnection) {
+        pairing = nil
+        updatePairingPrompt(nil)
+        pairingDeadlineTask?.cancel()
+        pendingActivation = nil
+        keepaliveTask?.cancel()
+        readLoopTask?.cancel()
+        refusedCandidates += 1
+        let error = ControlMessages.error(
+            localPeerId: localPeerId, sessionId: SessionId("n/a"), seq: seqCounter.nextSeq(),
+            sentAtMonoUs: monotonicNowUs(), code: errorCodeSessionAlreadyActive,
+            message: "a trusted peer took the session", fatal: true)
+        Task {
+            try? await victim.writeFrame(error)
+            victim.close()
+        }
     }
 
     /// The one place a connection becomes an authenticated RideLink session, and therefore the one
@@ -819,6 +1193,15 @@ public actor ControlSessionManager {
         // frame read off it is authorised by this record for as long as that frame exists.
         authenticatedConnection = AuthenticatedConnection(
             connection: pending.socket, generation: authenticationGeneration)
+        // ADR-030 §2: the first peer to pass the trust gate owns this listening lifetime, and only a
+        // real authentication refills the reconnect budget (SEC-002).
+        if expectedPeer == nil { expectedPeer = pending.identity }
+        activeIsPairing = false
+        // The lifetime now belongs to this peer, so an explicit pairing mode has nothing left to admit.
+        endPairingMode()
+        // Synchronous: the controller is a lock, not an actor (STATUS §4 problem 125), and `promote` already
+        // ended any run (`connectionPromoted(refillBudget: false)`), so there is no run for this to race.
+        reconnectController.reset()
         updateDiagnostics { $0.controlState = .connected }
         emit(.connected(
             remotePeerId: pending.remotePeerId,
@@ -875,6 +1258,7 @@ public actor ControlSessionManager {
             guard let sas6 = exchange.sas6 else { return }
             updatePairingPrompt(PairingPrompt(sas6: sas6, remotePeerId: remotePeerId, peerDisplayName: exchange.peerDisplayName))
             emit(.pairingRequired(remotePeerId: remotePeerId))
+            armPairingDeadline(socket: socket, exchange: exchange)
             if socket.isInitiator, let local = localIdentity {
                 try? await socket.writeFrame(
                     ControlMessages.pairRequest(
@@ -889,6 +1273,29 @@ public actor ControlSessionManager {
                 )
             }
         }
+    }
+
+    /// PROTOCOL §4.5's pre-authentication deadline (ADR-030 §3, replacing v1's "no pairing
+    /// timeout"). A pairing that neither user answers within `pairingDeadlineNs` fails exactly as a
+    /// rejected one does — the peer is told `pairing_rejected`, nothing is persisted, the connection
+    /// ends deliberately — so an unattended prompt cannot hold the one session slot for ever. Guarded
+    /// by the exchange's identity, so a deadline armed for an exchange that has since settled, been
+    /// displaced or been replaced does nothing.
+    private func armPairingDeadline(socket: ControlConnection, exchange: PairingExchange) {
+        pairingDeadlineTask?.cancel()
+        let deadlineNs = pairingDeadlineNs
+        // Actor-isolated (it captures `self`, not a weak reference), so the non-`Sendable` exchange
+        // never leaves this actor; it is held for at most the deadline.
+        pairingDeadlineTask = Task {
+            try? await Task.sleep(nanoseconds: deadlineNs)
+            guard !Task.isCancelled else { return }
+            await self.expirePairing(socket: socket, exchange: exchange)
+        }
+    }
+
+    private func expirePairing(socket: ControlConnection, exchange: PairingExchange) async {
+        guard pairing === exchange, activeSocket === socket, !authenticated else { return }
+        await failPairing(socket: socket, code: errorCodePairingRejected)
     }
 
     /// The user's answer on **this** device. Both users must confirm before any pin is written —
@@ -928,6 +1335,8 @@ public actor ControlSessionManager {
     /// session into `CONNECTING`), then `.connected` (`CONNECTING -> CONNECTED`), over the same socket.
     private func succeedPairing(_ peer: TrustedPeer) {
         pairing = nil
+        pairingDeadlineTask?.cancel()
+        endPairingMode() // one explicit action admits one pairing (ADR-030 Amendment A2)
         updatePairingPrompt(nil) // the six digits stop meaning anything the moment this settles
         emit(.pairingSucceeded(peer: peer))
         activateAuthenticatedSession()
@@ -944,6 +1353,7 @@ public actor ControlSessionManager {
         pairing = nil
         updatePairingPrompt(nil)
         pendingActivation = nil
+        endPairingMode() // a failed, rejected or expired pairing spends the explicit action too
         emit(.pairingFailed(code: code))
         try? await socket.writeFrame(
             ControlMessages.error(
@@ -1022,7 +1432,10 @@ public actor ControlSessionManager {
                     envelope: envelope
                 )
             case .malformed:
-                continue // PROTOCOL §2: log and continue, framing itself is intact
+                // PROTOCOL §2: log and continue, framing itself is intact — but an unauthenticated
+                // connection only gets so many (ADR-030 §4).
+                if spendPreAuthBudget(socket) { return await closeOverBudget(socket) }
+                continue
             case .frameTooLarge:
                 try? await socket.writeFrame(
                     ControlMessages.error(localPeerId: localPeerId, sessionId: sessionId, seq: seqCounter.nextSeq(), sentAtMonoUs: monotonicNowUs(), code: errorCodeFrameTooLarge, message: "frame exceeds cap", fatal: true)
@@ -1072,6 +1485,7 @@ public actor ControlSessionManager {
             if PlaybackMessageTypes.all.contains(envelope.type) || QueueMessageTypes.all.contains(envelope.type) {
                 await playback.countPreAuthenticationDrop()
             }
+            if spendPreAuthBudget(socket) { await closeOverBudget(socket) }
             return
         }
         // ADR-025 §4: the pre-authentication family is the one set of types allowed *past* the guard
@@ -1190,9 +1604,36 @@ public actor ControlSessionManager {
         }
     }
 
+    /// ADR-030 §4 (SEC-002 step 3). After SEC-001 one undecodable frame costs a linear scan and is
+    /// dropped with the connection kept, which is right for one bad frame and wrong for an endless
+    /// stream of them from a host that also answers every `PING`. So an **unauthenticated** active
+    /// connection may send `ConnectionAdmission.maxUnproductivePreAuthFrames` frames that achieve
+    /// nothing (undecodable, or reserved for an authenticated session); the next ends it. An
+    /// authenticated connection is the trusted peer and is unaffected, and a frame read from a
+    /// connection that is no longer the active one costs nothing here because it holds nothing.
+    private func spendPreAuthBudget(_ socket: ControlConnection) -> Bool {
+        guard socket === activeSocket, authenticatedConnection?.connection !== socket else { return false }
+        return preAuthBudget.spend()
+    }
+
+    private func closeOverBudget(_ socket: ControlConnection) async {
+        if pairing != nil {
+            await failPairing(socket: socket, code: errorCodeMalformedFrame)
+            return
+        }
+        try? await socket.writeFrame(
+            ControlMessages.error(
+                localPeerId: localPeerId, sessionId: activeSessionId, seq: seqCounter.nextSeq(),
+                sentAtMonoUs: monotonicNowUs(), code: errorCodeMalformedFrame,
+                message: "too many unusable frames", fatal: true))
+        await endConnection(socket, reason: .userEnded)
+    }
+
     private func endConnection(_ socket: ControlConnection, reason: LinkLossReason) async {
         guard activeSocket === socket else { return }
         activeSocket = nil
+        activeIdentity = nil
+        activeIsPairing = false
         endedDeliberately = reason != .network
         // Captured **before** the record is cleared, and identity-checked against the connection that
         // is actually ending, so it is the generation this connection's own activation assigned and
@@ -1206,8 +1647,12 @@ public actor ControlSessionManager {
         // A six-digit code belongs to one live TLS session (PROTOCOL §4.5.1). The moment that
         // session ends the code means nothing, so it is dropped here too rather than left on a
         // screen for a connection that no longer exists.
+        let endsAPairing = pairing != nil
         pairing = nil
         updatePairingPrompt(nil)
+        // ADR-030 Amendment A2: one explicit action admits one pairing, however it ends — a link that
+        // drops mid-pairing included, or a stranger could re-offer prompts for the rest of the window.
+        if endsAPairing { endPairingMode() }
         keepaliveTask?.cancel()
         clockSyncTask?.cancel()
         socket.close()
@@ -1367,7 +1812,7 @@ public actor ControlSessionManager {
                 // Published per attempt: publishing once, at ladder start, left the card one ladder
                 // behind (STATUS §4 problem 125).
                 await self.publishReconnectCount()
-                return await self.attemptConnection(host: host, port: port, local: local)
+                return await self.attemptConnection(host: host, port: port, local: local, requireAuthenticated: true)
             },
             onExhausted: { [weak self] run in
                 await self?.commitReconnectExhaustion(run)
@@ -1424,6 +1869,39 @@ public actor ControlSessionManager {
     /// Exposed for the frame-allowlist property test (PROTOCOL §7.1). `internal`, and read-only.
     static var preAuthenticationFrameTypesForTest: Set<String> { preAuthenticationFrameTypes }
 
+    /// What `revokePeer` found and did (SEC-007). Mirrors Android's `PeerRevocation.Outcome`.
+    public enum RevocationOutcome: Sendable, Equatable {
+        /// The forgotten peer's authenticated connection was ended here.
+        case endedConnection
+        /// It owns this listening lifetime while its link is down; the caller ends the session.
+        case ownsLifetime
+        /// It holds nothing here.
+        case nothing
+    }
+
+    /// SEC-007's revocation (ADR-012 Amendment A4), called **after** the user's forget removed the pin
+    /// from the trust store (so `promote`'s re-check already refuses the peer). Ends what that peer
+    /// still holds: its connection, if it is the session's — `BYE user_ended` to the peer, then ended
+    /// here exactly as a peer's `BYE` is, so one `.linkLost` naming the retired generation retires
+    /// voice, transfers (bulk tokens included) and synchronised playback through the boundary each
+    /// already has, and the FSM goes to `ENDING`. While its link is down the lifetime it owns is
+    /// reported as `.ownsLifetime`, and the coordinator ends the session as a user's End does. Either
+    /// way nothing more is promoted in this lifetime. Mirrors Android's `PeerRevocation`.
+    @discardableResult
+    public func revokePeer(_ peerId: PeerId) async -> RevocationOutcome {
+        // Decided with no suspension: this actor is re-entrant across `await`.
+        let socket = activeIdentity?.peerId == peerId ? activeSocket : nil
+        let ownsLifetime = !isShutDown && expectedPeer?.peerId == peerId
+        if socket != nil || ownsLifetime { lifetimeRevoked = true }
+        guard let socket else { return ownsLifetime ? .ownsLifetime : .nothing }
+        try? await socket.writeFrame(ControlMessages.bye(
+            localPeerId: localPeerId, sessionId: activeSessionId, seq: seqCounter.nextSeq(),
+            sentAtMonoUs: monotonicNowUs(), reason: byeReasonUserEnded
+        ))
+        await endConnection(socket, reason: .bye)
+        return .endedConnection
+    }
+
     public func shutdown(reason: String = byeReasonShutdown) async {
         isShutDown = true
         pairing = nil
@@ -1459,11 +1937,21 @@ public actor ControlSessionManager {
         for candidate in await arbiter.drainAll() {
             candidate.socket.close()
         }
+        // …and every connection still in its `HELLO` exchange, which the arbiter has not seen yet
+        // and which would otherwise stay open until its own 6 s deadline (SEC-003).
+        for socket in candidates.values {
+            socket.close()
+        }
+        pairingDeadlineTask?.cancel()
+        expectedPeer = nil
+        endPairingMode()
         if let socket = activeSocket {
             try? await socket.writeFrame(ControlMessages.bye(localPeerId: localPeerId, sessionId: activeSessionId, seq: seqCounter.nextSeq(), sentAtMonoUs: monotonicNowUs(), reason: reason))
             socket.close()
         }
         activeSocket = nil
+        activeIdentity = nil
+        activeIsPairing = false
         listener?.close()
         failAllPendingPings(with: ControlTransportError.notReady)
         updateDiagnostics { $0 = ControlDiagnostics(); $0.controlState = .ended }

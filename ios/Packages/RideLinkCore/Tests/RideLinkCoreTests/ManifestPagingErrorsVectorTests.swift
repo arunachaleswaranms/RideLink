@@ -8,15 +8,25 @@ import XCTest
 /// The mirror is `com.ridelink.core.manifest.ManifestPagingErrorsVectorTest`, running the **same
 /// file**.
 final class ManifestPagingErrorsVectorTests: XCTestCase {
-    private let expectedRowCount = 21
+    private let expectedRowCount = 35
+    /// SEC-012: the file's own filler, so a filler entry's staged cost is the generator's exactly.
+    private var filler: [String: Any] = [:]
 
     private func document() throws -> [String: Any] {
         // swiftlint:disable:next force_cast
         try Vectors.loadJSON("manifest-paging-errors/manifest_paging_errors_vectors.json") as! [String: Any]
     }
 
+    func testSec012ConstantsAreTheOnesTheFilePins() throws {
+        let constants = try document().dict("constants")
+        XCTAssertEqual(constants.int64("max_items"), ManifestStagingLimits.defaultMaxItems)
+        XCTAssertEqual(constants.int64("max_staged_bytes"), ManifestStagingLimits.defaultMaxStagedBytes)
+        XCTAssertEqual(constants.int64("item_overhead_bytes"), ManifestStagingLimits.itemOverheadBytes)
+    }
+
     func testEveryRowOfTheSharedFileHolds() throws {
         let doc = try document()
+        filler = doc.dict("entry_filler")
         var checked = 0
         for element in doc.array("rows") {
             guard let row = element as? [String: Any] else { return XCTFail("row is not an object") }
@@ -25,7 +35,10 @@ final class ManifestPagingErrorsVectorTests: XCTestCase {
             let events = row.array("events").map { eventFrom($0 as! [String: Any]) } // swiftlint:disable:this force_cast
             let expect = row.dict("expect")
 
-            var state = ManifestSyncState(liveRevision: previousRevision)
+            let limits = (row["limits"] as? [String: Any]).map {
+                ManifestStagingLimits(maxItems: $0.int64("max_items"), maxStagedBytes: $0.int64("max_staged_bytes"))
+            } ?? .default
+            var state = ManifestSyncState(liveRevision: previousRevision, limits: limits)
             var lastError: ManifestSyncError?
             var committed = false
             for event in events {
@@ -54,20 +67,24 @@ final class ManifestPagingErrorsVectorTests: XCTestCase {
     /// Reading the *real* content_hash/quick_id off the JSON, rather than fabricating a
     /// placeholder, is what makes the reconstructed digest match `DEFAULT_ENTRY_DIGEST` in
     /// `tools/generate_manifest_paging_errors_vectors.py`.
+    private func text(_ o: [String: Any], _ key: String) -> String {
+        o.strOpt(key) ?? filler.str(key)
+    }
+
     private func entryFromPartial(_ o: [String: Any]) -> ManifestEntry {
         let contentHash = o.strOpt("content_hash").map(ContentHash.init)
         return ManifestEntry(
             contentHash: contentHash,
             quickId: QuickId(o.str("quick_id")),
-            workKey: "k",
-            title: "t",
-            artist: "a",
-            album: "al",
+            workKey: text(o, "work_key"),
+            title: text(o, "title"),
+            artist: text(o, "artist"),
+            album: text(o, "album"),
             durationMs: 1000,
-            codec: "mp3",
+            codec: text(o, "codec"),
             bitrateKbps: 128,
             sizeBytes: 1000,
-            filename: "f.mp3",
+            filename: text(o, "filename"),
             hasArtwork: false
         )
     }
@@ -117,6 +134,7 @@ final class ManifestPagingErrorsVectorTests: XCTestCase {
         case .sequenceError: return "manifest_sequence_error"
         case .digestMismatch: return "manifest_digest_mismatch"
         case .incomplete: return "manifest_incomplete"
+        case .resourceLimit: return "manifest_resource_limit"
         }
     }
 }

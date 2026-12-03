@@ -8,6 +8,7 @@ import com.ridelink.core.model.ConnTiebreak
 import com.ridelink.core.model.PeerId
 import com.ridelink.core.model.SessionId
 import com.ridelink.core.model.SpkiHash
+import com.ridelink.core.security.ForgetOutcome
 import com.ridelink.core.security.InMemoryTrustedPeerStore
 import com.ridelink.core.security.TrustedPeer
 import com.ridelink.core.security.TrustedPeerStore
@@ -25,7 +26,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
-import java.io.IOException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
@@ -151,24 +151,40 @@ class SessionCoordinatorForgetPeerTest {
             assertEquals(ForgetPeerResult.FORGOTTEN, nonSuspending(rider))
         }
 
-    /** A forget that did not persist must not be reported as one: the phone is still trusted. */
+    /**
+     * A forget that did not persist must not be reported as one (SEC-007). Since the security integration the store
+     * is memory-first (ADR-012 Amendment A10, superseding this test's original "the phone is still trusted"
+     * contract): the pin leaves what this process trusts at once, the result says storage did not follow, and
+     * calling forget again retries the write.
+     */
     @Test
-    fun `a forget that cannot be persisted reports failure and keeps the phone listed`() {
-        val store = FailingForgetStore(InMemoryTrustedPeerStore(listOf(rider, pillion)))
+    fun `a forget that cannot be persisted reports NOT_PERSISTED, untrusts the phone now and can be retried`() {
+        val store = UnsavableForgetStore(InMemoryTrustedPeerStore(listOf(rider, pillion)))
         withCoordinator(store) { coordinator, _ ->
-            assertEquals(ForgetPeerResult.FAILED, coordinator.forgetPeer(rider))
-            assertEquals(rider, store.byPeerId(rider.peerId))
-            assertEquals(listOf(rider, pillion), coordinator.trustedPeerList.value)
+            assertEquals(ForgetPeerResult.NOT_PERSISTED, coordinator.forgetPeer(rider))
+            assertNull(store.byPeerId(rider.peerId), "untrusted for this process regardless of storage")
+            assertEquals(listOf(pillion), coordinator.trustedPeerList.value)
+            assertEquals(pillion, store.byPeerId(pillion.peerId), "another phone's record is untouched")
+
+            store.saves = true
+            assertEquals(ForgetPeerResult.FORGOTTEN, coordinator.forgetPeer(rider), "a retry re-attempts the write")
+            assertEquals(ForgetPeerResult.NOT_STORED, coordinator.forgetPeer(rider), "and then nothing is left to forget")
         }
     }
 
-    /** A successful pairing appears in the list, so the user can find the phone to forget it later. */
+    /**
+     * A successful pairing appears in the list, so the user can find the phone to forget it later. The pin is
+     * written by PROTOCOL §4.5's exchange before `PairingSucceeded` is emitted; since the security integration the
+     * coordinator only refreshes that record (`touch`, which never creates one — SEC-007), so the test writes the
+     * pin where the exchange does.
+     */
     @Test
     fun `a new pairing is listed`() =
-        withCoordinator(InMemoryTrustedPeerStore()) { coordinator, _ ->
+        withCoordinator(InMemoryTrustedPeerStore()) { coordinator, store ->
             assertEquals(emptyList(), coordinator.trustedPeerList.value)
             assertEquals(true, coordinator.applyEvent(SessionEvent.StartDiscovery))
             assertEquals(true, coordinator.applyEvent(SessionEvent.PeerSelected))
+            store.remember(rider) // PairingExchange's write, after both users confirmed
             coordinator.handleControlEvent(ControlEvent.PairingSucceeded(rider))
             assertEquals(listOf(rider.peerId), coordinator.trustedPeerList.value.map { it.peerId })
         }
@@ -195,10 +211,24 @@ class SessionCoordinatorForgetPeerTest {
     private val pillion =
         TrustedPeer(PeerId("1111222233334444"), SpkiHash("sha256:" + "ef".repeat(32)), "Pillion", 10L, 100L)
 
-    private class FailingForgetStore(
-        private val delegate: TrustedPeerStore,
+    /** Memory-first like the real stores: forgets in memory at once, and reaches "disk" only once [saves] is true. */
+    private class UnsavableForgetStore(
+        private val delegate: InMemoryTrustedPeerStore,
     ) : TrustedPeerStore by delegate {
-        override fun forget(peerId: PeerId): Unit = throw IOException("disk full")
+        var saves = false
+        private val onDisk = delegate.all().map { it.peerId }.toMutableSet()
+
+        override fun forget(peerId: PeerId): ForgetOutcome {
+            val inMemory = delegate.forget(peerId) == ForgetOutcome.FORGOTTEN
+            return when {
+                peerId !in onDisk -> if (inMemory) ForgetOutcome.FORGOTTEN else ForgetOutcome.NOT_STORED
+                !saves -> ForgetOutcome.NOT_PERSISTED
+                else -> {
+                    onDisk.remove(peerId)
+                    ForgetOutcome.FORGOTTEN
+                }
+            }
+        }
     }
 
     private fun withCoordinator(body: suspend (SessionCoordinator, TrustedPeerStore) -> Unit) =

@@ -7,15 +7,34 @@ import RideLinkCore
 /// connections ... are held by the transport layer, not by the coordinator, so a losing socket
 /// can never touch session state."
 ///
-/// `conn_tiebreak` is stable for the whole discovery session (ADR-015), so as soon as it is known
-/// on *either* direction it resolves the outcome for *both* possible connections to this peer —
-/// there is only ever at most one outbound and one inbound candidate per remote peer at a time.
+/// **Candidates are held per remote identity** — the `peer_id` the peer claimed *and* the
+/// `identity_spki_sha256` its certificate proved (SEC-003, ADR-015 Amendment A3). This used to be
+/// one outbound and one inbound slot for the whole listener, so a connection from one host was
+/// resolved against a connection from a *different* host as if the two were duplicates, and a
+/// second candidate in the same direction silently overwrote the first, whose socket was then
+/// neither promoted nor closed. Now:
+///
+/// - only two connections with the same `Key` are ever compared;
+/// - a newer candidate in the same direction for the same `Key` **displaces** the older one, which
+///   is returned to the caller to close;
+/// - a byte-identical tie returns **both** sockets to be closed, not just the caller's;
+/// - at most `maxHeldPeers` identities are held at once (`.refused` beyond that).
+///
+/// Every candidate that enters `register` therefore leaves by exactly one of: a `Result` the
+/// caller acts on, `finalizeIfStillLone`, or `drainAll`. Mirrors Android's
+/// `DuplicateConnectionArbiter`.
 ///
 /// Because a rival connection can complete its handshake a moment after this one does, a
 /// candidate that arrives alone is held for `gracePeriodNs` before being declared the sole
 /// survivor — short enough not to be felt as latency, long enough to catch the "both peers retry
 /// within milliseconds of each other" race PROTOCOL §4.2 describes as the normal case.
 public actor DuplicateConnectionArbiter {
+    /// One remote identity: the claimed `peer_id` and the SPKI its certificate proved (ADR-012).
+    public struct Key: Hashable, Sendable {
+        public let peerId: PeerId
+        public let spki: SpkiHash
+    }
+
     public struct Candidate: Sendable {
         public let socket: ControlConnection
         public let outcome: HandshakeOutcome
@@ -23,6 +42,13 @@ public actor DuplicateConnectionArbiter {
         public init(socket: ControlConnection, outcome: HandshakeOutcome) {
             self.socket = socket
             self.outcome = outcome
+        }
+
+        public var key: Key {
+            guard case .success(let remotePeerId, _, _, _, let spki, _) = outcome else {
+                preconditionFailure("Candidate must wrap a successful handshake outcome")
+            }
+            return Key(peerId: remotePeerId, spki: spki)
         }
 
         fileprivate var success: (remotePeerId: PeerId, remoteConnTiebreak: ConnTiebreak, sessionId: SessionId, leaderPeerId: PeerId) {
@@ -34,66 +60,85 @@ public actor DuplicateConnectionArbiter {
     }
 
     public enum Result: Sendable {
-        /// No rival yet. Caller should wait `gracePeriodNs` then call `finalizeIfStillLone`.
-        case awaitingRival(Candidate)
+        /// No rival yet. Close `displaced` (if any), wait `gracePeriodNs`, then call `finalizeIfStillLone`.
+        case awaitingRival(Candidate, displaced: Candidate?)
         /// `loser` is `nil` when there was never a rival to close.
         case survivor(winner: Candidate, loser: Candidate?)
-        /// conn_tiebreak values were byte-identical (2^-128): both closed, retry with `newConnTiebreak`.
-        case tieRetry(newConnTiebreak: ConnTiebreak)
+        /// conn_tiebreak values were byte-identical (2^-128): close **both** of `toClose`, retry with `newConnTiebreak`.
+        case tieRetry(newConnTiebreak: ConnTiebreak, toClose: [Candidate])
+        /// Already holding `maxHeldPeers` identities; the caller closes the candidate.
+        case refused(Candidate)
     }
 
     public static let gracePeriodNs: UInt64 = 300_000_000 // 300ms
 
-    private let localPeerId: PeerId
-    private var myConnTiebreak: ConnTiebreak
-    private var outbound: Candidate?
-    private var inbound: Candidate?
+    private struct Slot {
+        var outbound: Candidate?
+        var inbound: Candidate?
+    }
 
-    public init(localPeerId: PeerId, initialConnTiebreak: ConnTiebreak) {
+    private let localPeerId: PeerId
+    private let maxHeldPeers: Int
+    private var myConnTiebreak: ConnTiebreak
+    private var slots: [Key: Slot] = [:]
+
+    public init(localPeerId: PeerId, initialConnTiebreak: ConnTiebreak, maxHeldPeers: Int = ConnectionAdmission.maxPendingHandshakes) {
         self.localPeerId = localPeerId
         self.myConnTiebreak = initialConnTiebreak
+        self.maxHeldPeers = maxHeldPeers
     }
 
     public var connTiebreak: ConnTiebreak { myConnTiebreak }
 
+    /// For tests: how many candidates are held right now.
+    var heldCount: Int { slots.values.reduce(0) { $0 + ($1.outbound == nil ? 0 : 1) + ($1.inbound == nil ? 0 : 1) } }
+
     public func register(_ candidate: Candidate) -> Result {
+        let key = candidate.key
+        if slots[key] == nil, slots.count >= maxHeldPeers { return .refused(candidate) }
+        var slot = slots[key] ?? Slot()
+        let displaced: Candidate?
         if candidate.socket.isInitiator {
-            outbound = candidate
+            displaced = slot.outbound
+            slot.outbound = candidate
         } else {
-            inbound = candidate
+            displaced = slot.inbound
+            slot.inbound = candidate
         }
-        guard let o = outbound, let i = inbound else {
-            return .awaitingRival(candidate)
+        guard let o = slot.outbound, let i = slot.inbound else {
+            slots[key] = slot
+            return .awaitingRival(candidate, displaced: displaced)
         }
+        // A slot never holds both directions at once — a pair resolves the moment it forms — so a
+        // candidate that completes a pair cannot have displaced anything.
+        assert(displaced == nil)
+        slots[key] = nil
 
         let verdict = Dedup.resolve(
             Dedup.PeerTiebreak(peerId: localPeerId, connTiebreak: myConnTiebreak),
             Dedup.PeerTiebreak(peerId: o.success.remotePeerId, connTiebreak: o.success.remoteConnTiebreak)
         )
-        outbound = nil
-        inbound = nil
-
         switch verdict {
         case .survivor(let side):
             return side == .a ? .survivor(winner: o, loser: i) : .survivor(winner: i, loser: o)
         case .tie:
             let fresh = ConnTiebreakGenerator.generate()
             myConnTiebreak = fresh
-            return .tieRetry(newConnTiebreak: fresh)
+            return .tieRetry(newConnTiebreak: fresh, toClose: [o, i])
         }
     }
 
-    /// - Returns: `candidate` if it is still the only registered one (no rival arrived), else `nil`.
+    /// - Returns: `candidate` if it is still the only registered one for its identity (no rival
+    ///   arrived), else `nil` — because a rival resolved it, a newer candidate displaced it, or
+    ///   `drainAll` took it. In each of those cases whoever did so owns closing it.
     public func finalizeIfStillLone(_ candidate: Candidate) -> Candidate? {
-        if outbound?.socket === candidate.socket, inbound == nil {
-            outbound = nil
-            return candidate
-        }
-        if inbound?.socket === candidate.socket, outbound == nil {
-            inbound = nil
-            return candidate
-        }
-        return nil
+        let key = candidate.key
+        guard let slot = slots[key] else { return nil }
+        let lone = (slot.outbound?.socket === candidate.socket && slot.inbound == nil)
+            || (slot.inbound?.socket === candidate.socket && slot.outbound == nil)
+        guard lone else { return nil }
+        slots[key] = nil
+        return candidate
     }
 
     /// Drains and returns every currently-held candidate, clearing arbiter state. Used on
@@ -101,9 +146,8 @@ public actor DuplicateConnectionArbiter {
     /// period is a real open socket the transport layer is holding, and it must be closed like
     /// any other live socket rather than left to resolve on its own after the owner is gone.
     public func drainAll() -> [Candidate] {
-        let held = [outbound, inbound].compactMap { $0 }
-        outbound = nil
-        inbound = nil
+        let held = slots.values.flatMap { [$0.outbound, $0.inbound].compactMap { $0 } }
+        slots.removeAll()
         return held
     }
 }

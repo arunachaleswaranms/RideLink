@@ -46,8 +46,29 @@ public final class SessionCoordinator {
 
     /// A refused handshake the user needs to see rather than a transient failure to retry.
     /// `pin_mismatch` above all: ADR-012 requires it to surface as a security warning and never to
-    /// be auto-resolved by re-pairing.
-    public private(set) var securityAlert: String?
+    /// be auto-resolved by re-pairing. What reaches this, and what a repeat is suppressed by, is
+    /// `SecurityAlertGate`'s decision (ADR-012 Amendment A3), never this class's.
+    public var securityAlert: String? { alerts.current }
+
+    /// ADR-012 Amendment A3's alert policy, pure and pinned by the shared vectors.
+    private var alerts = SecurityAlertGate()
+
+    /// Unsolicited handshake refusals this discovery session that were counted but not shown.
+    public var suppressedUnsolicitedAlerts: Int { alerts.suppressedUnsolicited }
+
+    /// Whether any trusted peer is stored. While one is, an unknown phone is refused unless the user
+    /// explicitly opens pairing mode (`pairNewPhone()`); with none, a first meeting is unchanged
+    /// (ADR-030 Amendment A2).
+    public private(set) var hasTrustedPeer = false
+
+    /// The phones this one trusts, for the *Paired phones* list (STATUS §4 problem 126, SEC-007): most
+    /// recently seen first. A projection of the trusted-peer store, refreshed whenever this coordinator
+    /// changes it, and never a second source of trust: the pin check reads the store, not this list.
+    /// Names are the other phone's own claim, already sanitised (SEC-009).
+    public private(set) var trustedPeerList: [TrustedPeer] = []
+
+    /// Whether the explicit "Pair a new phone" is open right now (ADR-030 Amendment A2).
+    public private(set) var pairingModeOpen = false
 
     /// This device's own `identity_spki_sha256`, redacted to 6 hex for display (ARCHITECTURE §11).
     public let localIdentityPrefix: String
@@ -144,6 +165,7 @@ public final class SessionCoordinator {
     /// consumer is one of the `sessionWork` tasks the teardown cancels *and awaits*.
     private var controlEventChannel: OrderedEventChannel<ControlEvent>?
     private var pairingPromptChannel: OrderedEventChannel<PairingPrompt?>?
+    private var pairingModeChannel: OrderedEventChannel<Bool>?
 
     /// Phase 2a. Built per authenticated session by `attachVoice` and torn down with it, so there is
     /// exactly one per two-person session and none at all before the trust gate has passed
@@ -198,7 +220,8 @@ public final class SessionCoordinator {
         // DispatchTime's uptimeNanoseconds is mach_absolute_time-backed — monotonic, matching
         // ARCHITECTURE §7's "monotonic clocks only" rule.
         let monotonicNowUs: @Sendable () -> Int64 = { Int64(DispatchTime.now().uptimeNanoseconds / 1000) }
-        logger = StructuredLogger(sink: sink, monotonicNowUs: monotonicNowUs)
+        let structuredLogger = StructuredLogger(sink: sink, monotonicNowUs: monotonicNowUs)
+        logger = structuredLogger
         diagnosticsExport = DiagnosticsExportSource(
             sink: sink,
             provenance: Self.exportProvenance(Bundle.main),
@@ -206,6 +229,15 @@ public final class SessionCoordinator {
         )
 
         let directory = Self.securityDirectory()
+        // SEC-006: every write under security/ re-applies the backup exclusion first and is refused
+        // — logged, never silent — while it cannot be applied. The first attempt is made here.
+        let securityWriteGuard = DeviceLocalDirectory.writeGuard(for: directory) { error in
+            structuredLogger.warn(
+                "SessionCoordinator",
+                "security/ not excluded from backup (\(DeviceLocalDirectory.describe(error))); pins held in memory, nothing new written"
+            )
+        }
+        _ = try? securityWriteGuard()
         // The one wall-clock read in the app, and only X.509 uses it — see `UtcTime` for why
         // certificate validity is the single permitted exception to the monotonic-clocks rule.
         let identity = try DeviceIdentityStore().loadOrCreate(now: UtcTime(Int64(Date().timeIntervalSince1970)))
@@ -216,8 +248,14 @@ public final class SessionCoordinator {
         let channel = TlsControlChannel(identity: identity)
         SecureTransportPolicy.requireSecure(channel)
 
-        trustedPeers = FileTrustedPeerStore(url: directory.appendingPathComponent("trusted_peers.json"))
-        let localPeerId = LocalPeerIdStore(url: directory.appendingPathComponent("peer_id")).loadOrCreate()
+        trustedPeers = FileTrustedPeerStore(
+            url: directory.appendingPathComponent("trusted_peers.json"),
+            beforeWrite: securityWriteGuard
+        )
+        let localPeerId = LocalPeerIdStore(
+            url: directory.appendingPathComponent("peer_id"),
+            beforeWrite: securityWriteGuard
+        ).loadOrCreate()
         self.localPeerId = localPeerId
 
         controlSessionManager = ControlSessionManager(
@@ -241,15 +279,14 @@ public final class SessionCoordinator {
             connTiebreak: ConnTiebreakGenerator.generate(),
             identitySpkiSha256: identity.identitySpkiSha256
         )
-        refreshTrustedPeerList()
+        refreshTrustedPeerStored()
     }
 
     private static func securityDirectory() -> URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory())
-        let directory = base.appendingPathComponent("RideLink/security", isDirectory: true)
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        return directory
+        // Created and excluded by the write guard in `init` (SEC-006, ARCHITECTURE §11 item 8).
+        return base.appendingPathComponent("RideLink/security", isDirectory: true)
     }
 
     /// Phase 4's shared-library stack (ADR-023), non-nil once the composition root
@@ -297,7 +334,13 @@ public final class SessionCoordinator {
             libraryDatabaseQueue: libraryDatabaseQueue,
             libraryIndexer: libraryIndexer,
             monotonicNowUs: monotonicNowUs,
-            activeCacheHash: activeCacheHash
+            activeCacheHash: activeCacheHash,
+            onBackupExclusionFailure: { [logger] error in
+                logger.warn(
+                    "SharedLibraryCoordinator",
+                    "transfer_cache/ not excluded from backup (\(DeviceLocalDirectory.describe(error))); transfer refused"
+                )
+            }
         )
     }
 
@@ -359,21 +402,28 @@ public final class SessionCoordinator {
         launchInSession { _ in await manager.confirmPairing(accepted: accepted) }
     }
 
-    /// The user's confirmed *Forget peer* (ADR-012 Amendment A1, STATUS §4 problem 126): the only
-    /// recovery ADR-012, ARCHITECTURE §4.3 and PROTOCOL §4.5.3 allow from a genuine key change or a
-    /// `pin_mismatch`. The mirror of Android's `SessionCoordinator.forgetPeer`.
+    /// The user's confirmed *Forget peer* (ADR-012 Amendments A1 and A4, reconciled by Amendment A10;
+    /// STATUS §4 problem 126, SEC-007): the only recovery ADR-012, ARCHITECTURE §4.3 and PROTOCOL §4.5.3
+    /// allow from a genuine key change or a `pin_mismatch`. The mirror of Android's
+    /// `SessionCoordinator.forgetPeer`.
     ///
     /// Removes **only** `peer`'s pin. The Keychain identity, the local `peer_id`, the music library,
     /// settings and every other peer's record are untouched — nothing here reaches them. The next
     /// connection to that phone is a first meeting: PROTOCOL §4.5's six digits, compared and confirmed
-    /// on both screens, before anything is trusted again.
+    /// on both screens, before anything is trusted again; forgetting the last phone restores the
+    /// first-meeting behaviour (ADR-030 Amendment A2).
     ///
     /// Refused outside `.idle` (`ForgetPeerPolicy`): a live session is ended with `endSession()`, whose
-    /// single teardown owner is the one way a session ends (ADR-026), never by a forget. The policy is
-    /// read here, on the main actor, but the write happens after a hop to the manager actor, and
-    /// *Find other phone* can start a session during that hop. So the policy read also takes a
-    /// `ForgetPeerAdmission`, and the write runs only if no session has begun since. A forget that
-    /// loses that race is refused with nothing changed (ADR-012 Amendment A2).
+    /// single teardown owner is the one way a session ends (ADR-026), never by a forget — so nothing here
+    /// ends a session. The policy is read here, on the main actor, but the write happens after a hop to
+    /// the manager actor, and *Find other phone* can start a session during that hop. So the policy read
+    /// also takes a `ForgetPeerAdmission`, and the write runs only if no session has begun since. A forget
+    /// that loses that race is refused with nothing changed (ADR-012 Amendment A2).
+    ///
+    /// Admitted, the pin leaves what this process trusts first and unconditionally, and the result says
+    /// whether storage followed, so the UI never reports a forget as done when it is not: `.notPersisted`
+    /// means the phone is untrusted now but may be trusted again after a restart, and calling this again
+    /// retries the write.
     @discardableResult
     public func forgetPeer(_ peer: TrustedPeer) async -> ForgetPeerResult {
         let status = state.status
@@ -381,38 +431,58 @@ public final class SessionCoordinator {
             logger.warn("SessionCoordinator", "forget \(peer.peerId) refused in \(status): end the session first")
             return .refusedSessionActive
         }
-        let result: ForgetPeerResult
-        do {
-            guard try await controlSessionManager.forgetTrustedPeer(peer.peerId, admittedBy: admission) else {
-                logger.warn("SessionCoordinator", "forget \(peer.peerId) refused: a session began before it was written")
-                return .refusedSessionActive
-            }
-            logger.info("SessionCoordinator", "forgot \(peer.peerId) (\(peer.identitySpkiSha256)); next connection pairs afresh")
-            // The alert was about this pin; with the pin gone it describes nothing.
-            securityAlert = nil
-            result = .forgotten
-        } catch {
-            logger.warn("SessionCoordinator", "forget \(peer.peerId) failed to persist")
-            result = .failed
+        guard let outcome = await controlSessionManager.forgetTrustedPeer(peer.peerId, admittedBy: admission) else {
+            logger.warn("SessionCoordinator", "forget \(peer.peerId) refused: a session began before it was written")
+            return .refusedSessionActive
         }
-        refreshTrustedPeerList()
-        return result
-    }
-
-    /// The phones this one trusts, for the *Paired phones* list (STATUS §4 problem 126). A projection
-    /// of the trusted-peer store, refreshed whenever this coordinator changes it, and never a second
-    /// source of trust: the pin check reads the store, not this list.
-    public private(set) var trustedPeerList: [TrustedPeer] = []
-
-    private func refreshTrustedPeerList() {
-        // Most recently seen first, so the phone the user rides with is at the top of the list.
-        trustedPeerList = trustedPeers.all().sorted {
-            ($0.lastSeenAtEpochSeconds, $1.peerId.value) > ($1.lastSeenAtEpochSeconds, $0.peerId.value)
+        refreshTrustedPeerStored()
+        // The alert was about this pin; with the pin gone from what this process trusts it describes nothing.
+        alerts.dismiss()
+        logger.info("SessionCoordinator", "forgot \(peer.peerId) (\(peer.identitySpkiSha256)): \(outcome)")
+        switch outcome {
+        case .forgotten: return .forgotten
+        case .notStored: return .notStored
+        case .notPersisted: return .notPersisted
         }
     }
 
     public func dismissSecurityAlert() {
-        securityAlert = nil
+        alerts.dismiss()
+    }
+
+    /// Re-reads the trusted-peer store into its two projections: whether any phone is trusted (ADR-030
+    /// Amendment A2) and the *Paired phones* list. Called whenever this coordinator changes the store.
+    private func refreshTrustedPeerStored() {
+        let all = trustedPeers.all()
+        hasTrustedPeer = !all.isEmpty
+        // Most recently seen first, so the phone the user rides with is at the top of the list.
+        trustedPeerList = all.sorted {
+            ($0.lastSeenAtEpochSeconds, $1.peerId.value) > ($1.lastSeenAtEpochSeconds, $0.peerId.value)
+        }
+    }
+
+    /// The user's explicit "Pair a new phone" (ADR-030 Amendment A2). Legal only while discovering,
+    /// because only then does no peer own this discovery session. Opens pairing mode for one pairing
+    /// and at most two minutes, and dials the first discovered phone again: the new phone's own dial
+    /// may already have been refused before the user tapped this, and nothing else would retry it.
+    /// A trusted peer still connects silently; a stored pin is never replaced.
+    public func pairNewPhone() {
+        guard state.status == .discovering else { return }
+        let manager = controlSessionManager
+        launchInSession { [weak self] _ in
+            // `pairingModeOpen` itself arrives on the manager's ordered channel: one source, not two.
+            guard await manager.openPairingMode(), let self else { return }
+            self.logger.info("SessionCoordinator", "pairing mode opened by the user")
+            guard self.state.status == .discovering else { return }
+            self.connectAttempted = false
+            if let first = self.discoveredPeers.first { self.maybeConnect(first) }
+        }
+    }
+
+    /// Closes pairing mode. A pairing it already admitted finishes, or is rejected, on its own prompt.
+    public func cancelPairNewPhone() {
+        let manager = controlSessionManager
+        launchInSession { _ in await manager.closePairingMode() }
     }
 
     /// ARCHITECTURE §3's `IDLE -> DISCOVERING`. Rejected from every other state by `SessionFsm`,
@@ -498,6 +568,9 @@ public final class SessionCoordinator {
         connectAttempted = false
         discoveredPeers = []
         discoveryCount = 0
+        // ADR-012 Amendment A3: one more unsolicited alert per class for the new discovery session.
+        alerts.newDiscoverySession()
+        refreshTrustedPeerStored()
         // PROTOCOL §4.4's revision is per sender per **session**, so a new discovery session restarts the
         // numbering — and the peer's held state goes with it, since it belonged to the old one.
         //
@@ -534,6 +607,14 @@ public final class SessionCoordinator {
             }
         }
 
+        let pairingModes = OrderedEventChannel<Bool>()
+        pairingModeChannel = pairingModes
+        launchInSession { [weak self] _ in
+            for await open in pairingModes.stream {
+                self?.pairingModeOpen = open
+            }
+        }
+
         controlPlaneStarted = true
         launchInSession { [weak self] id in
             // **Nothing shared is touched until the previous session is terminal.** The control
@@ -546,6 +627,7 @@ public final class SessionCoordinator {
             guard let self, self.ownsSessionWork(id) else { return }
             await manager.setOnEvent { event in events.send(event) }
             await manager.setOnPairingPromptChanged { prompt in prompts.send(prompt) }
+            await manager.setOnPairingModeChanged { open in pairingModes.send(open) }
             await manager.setOnDiagnosticsChanged { [weak self] diagnostics in
                 Task { @MainActor in
                     guard let self, self.ownsSessionWork(id) else { return }
@@ -648,6 +730,11 @@ public final class SessionCoordinator {
         controlEventChannel = nil
         pairingPromptChannel?.finish()
         pairingPromptChannel = nil
+        pairingModeChannel?.finish()
+        pairingModeChannel = nil
+        // The manager closes pairing mode in `shutdown()`, but that notification would arrive on the
+        // channel just finished; the session that opened it is over, so it is closed here too.
+        pairingModeOpen = false
         let endingWork = sessionWork
         sessionWork.removeAll()
         let endingControlPlane = controlPlaneStarted
@@ -1047,15 +1134,21 @@ public final class SessionCoordinator {
             // `PairingExchange` already wrote the pin, exactly once and only after both users
             // confirmed.
             logger.info("SessionCoordinator", "paired with \(peer.peerId) (\(peer.identitySpkiSha256))")
-            refreshTrustedPeerList()
+            refreshTrustedPeerStored()
         case .pairingFailed(let code):
-            securityAlert = code
+            alerts.solicited(code)
         case .handshakeRefused(let code):
             // pin_mismatch is the one that must never be quietly retried (ADR-012): it means the
             // key behind a familiar peer_id changed, which is either a reinstall or an attack, and
-            // only the user can tell those apart.
-            securityAlert = code
+            // only the user can tell those apart. This phone's own dial, so always a candidate for
+            // the screen.
+            alerts.solicited(code)
             logger.warn("SessionCoordinator", "handshake refused: \(code)")
+        case .unsolicitedHandshakeRefused(let code):
+            // A connection that reached this phone (ADR-012 Amendment A3): logged and counted every
+            // time, shown at most once per class per discovery session, never a transition.
+            alerts.unsolicited(code)
+            logger.warn("SessionCoordinator", "inbound handshake refused: \(code)")
         case .connected(_, _, let isLocalLeader, let authGeneration):
             attachVoice(isLocalLeader: isLocalLeader, authGeneration: authGeneration)
             // PROTOCOL §4.4 names `CONNECTED` as one of the two moments an `AUDIO_STATE` is sent

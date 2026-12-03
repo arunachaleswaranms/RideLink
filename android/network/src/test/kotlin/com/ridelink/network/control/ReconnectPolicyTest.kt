@@ -123,7 +123,7 @@ class ReconnectPolicyTest {
                 }, onExhausted = { firstExhausted.complete(Unit) })
                 withTimeout(5_000) { parked.receive() }
 
-                controller.connectionPromoted() // e.g. the peer dialled in
+                controller.connectionPromoted(refillBudget = true) // e.g. the peer dialled in
                 free = true
                 release.send(Unit)
                 delay(SETTLE_MS)
@@ -166,7 +166,7 @@ class ReconnectPolicyTest {
                     onExhausted = { exhausted.complete(Unit) },
                 )
                 withTimeout(5_000) { entered.await() }
-                controller.connectionPromoted()
+                controller.connectionPromoted(refillBudget = true)
                 release.complete(Unit)
                 delay(SETTLE_MS)
 
@@ -190,7 +190,7 @@ class ReconnectPolicyTest {
                 controller.start(
                     onAttempt = {
                         attempts += 1
-                        controller.connectionPromoted() // promote() runs on this very coroutine
+                        controller.connectionPromoted(refillBudget = true) // promote() runs on this very coroutine
                         delay(1) // a suspension point: it would throw here if the run had cancelled itself
                         done.complete(true)
                         true
@@ -218,12 +218,74 @@ class ReconnectPolicyTest {
                 assertTrue(controller.commitExhaustion(decided), "the deciding run still owns the budget")
                 assertFalse(controller.commitExhaustion(decided), "and commits exactly once")
 
-                controller.connectionPromoted() // refreshes the budget for the next run
+                controller.connectionPromoted(refillBudget = true) // refreshes the budget for the next run
                 val second = CompletableDeferred<ReconnectRun>()
                 controller.start(onAttempt = { false }, onExhausted = { run -> second.complete(run) })
                 val stale = withTimeout(5_000) { second.await() }
-                controller.connectionPromoted() // a promotion lands between the decision and its commit
+                controller.connectionPromoted(refillBudget = true) // a promotion lands between the decision and its commit
                 assertFalse(controller.commitExhaustion(stale), "a promotion that ended the run first wins")
+            } finally {
+                scope.cancel()
+            }
+        }
+
+    /**
+     * The security integration's mode (SEC-002, CLAUDE.md rule 30): [ControlSessionManager] ends the run at promotion
+     * without refilling the budget, and refills it only with [ReconnectController.reset] once the session passes the
+     * trust gate. A promotion therefore still ends the run (problem 125), but a restart before any authentication
+     * continues the spent budget.
+     */
+    @Test
+    fun `a promotion that does not refill ends the run and leaves the spent budget for reset to refill`() =
+        runBlocking {
+            val scope = CoroutineScope(Job())
+            try {
+                val controller = ReconnectController(scope, Random(15)) { }
+                val first = CompletableDeferred<ReconnectRun>()
+                controller.start(onAttempt = { false }, onExhausted = { run -> first.complete(run) })
+                val decided = withTimeout(5_000) { first.await() }
+                assertTrue(controller.commitExhaustion(decided))
+
+                // Promoted, not authenticated: the spent budget is not refilled.
+                controller.connectionPromoted(refillBudget = false)
+                var unrefilledAttempts = 0
+                val unrefilled = CompletableDeferred<ReconnectRun>()
+                controller.start(onAttempt = {
+                    unrefilledAttempts += 1
+                    false
+                }, onExhausted = { run -> unrefilled.complete(run) })
+                assertTrue(controller.commitExhaustion(withTimeout(5_000) { unrefilled.await() }))
+                assertEquals(0, unrefilledAttempts, "a promotion is not an authentication: no budget came back")
+
+                // Authenticated: reset refills it.
+                controller.reset()
+                var refilledAttempts = 0
+                val refilled = CompletableDeferred<ReconnectRun>()
+                controller.start(onAttempt = {
+                    refilledAttempts += 1
+                    false
+                }, onExhausted = { run -> refilled.complete(run) })
+                withTimeout(5_000) { refilled.await() }
+                assertTrue(refilledAttempts >= MIN_FULL_BUDGET_ATTEMPTS, "reset refills the budget: $refilledAttempts")
+
+                // And a non-refilling promotion still ends a parked run, which then makes no attempt.
+                val parked = CompletableDeferred<Unit>()
+                val release = CompletableDeferred<Unit>()
+                val parking =
+                    ReconnectController(scope, Random(16)) {
+                        parked.complete(Unit)
+                        release.await()
+                    }
+                var afterPromotion = 0
+                parking.start(onAttempt = {
+                    afterPromotion += 1
+                    false
+                }, onExhausted = { })
+                withTimeout(5_000) { parked.await() }
+                parking.connectionPromoted(refillBudget = false)
+                release.complete(Unit)
+                delay(SETTLE_MS)
+                assertEquals(0, afterPromotion, "the ended run made no attempt")
             } finally {
                 scope.cancel()
             }

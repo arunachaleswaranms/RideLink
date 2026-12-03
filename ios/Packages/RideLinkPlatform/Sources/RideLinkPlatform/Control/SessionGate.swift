@@ -57,6 +57,12 @@ public enum SessionGate {
         case .pairingFailed, .handshakeRefused:
             return status == .pairing ? .pairingRejectedOrTimeout : nil
 
+        // ADR-012 Amendment A3: a refusal of a connection that merely *reached* this phone is
+        // something any host on the Wi-Fi can cause, so it never moves the session — not out of
+        // `.pairing` (this phone's own dial may still be in flight), not out of `.reconnecting`, never.
+        case .unsolicitedHandshakeRefused:
+            return nil
+
         case .linkLost(let reason, _):
             return linkLost(reason: reason, status: status)
 

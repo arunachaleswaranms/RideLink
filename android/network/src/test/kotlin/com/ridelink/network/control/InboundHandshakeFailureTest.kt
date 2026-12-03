@@ -23,7 +23,11 @@ import kotlin.test.fail
  * waited for a TLS answer that never came, while the UI kept saying "Finding your peer…".
  *
  * A failed candidate is that candidate's failure, never the listener's. Real TLS 1.3 with real
- * identities; the failing candidates are the two cheapest things any host on the Wi-Fi can do.
+ * identities; the failing candidates are the two cheapest things any host on the Wi-Fi can do, and
+ * they come from a different address (`::1`) than the real peer (`127.0.0.1`): since ADR-030 §1 a
+ * listener holds at most two pending handshakes per address, so junk from the peer's *own* address,
+ * an instant before it dials, could legitimately fill that address's quota — the threat this test
+ * models is another host on the network.
  */
 class InboundHandshakeFailureTest {
     private val clock = AtomicLong(1_000_000L)
@@ -79,9 +83,10 @@ class InboundHandshakeFailureTest {
 
     /** Writes garbage and waits for the server to give up on it (EOF), so the next candidate is
      *  only accepted after this one has definitely failed. */
+    @Suppress("SwallowedException") // a reset is the answer being waited for, not a failure
     private suspend fun sendNotTls(port: Int) =
         withContext(Dispatchers.IO) {
-            Socket("127.0.0.1", port).use { socket ->
+            Socket(HostileHosts.ATTACKER_HOST, port).use { socket ->
                 socket.soTimeout = TEST_BOUND_MS.toInt()
                 socket.getOutputStream().apply {
                     write("GET / HTTP/1.1\r\nHost: ridelink\r\n\r\n".toByteArray())
@@ -91,13 +96,19 @@ class InboundHandshakeFailureTest {
                     while (socket.getInputStream().read() != -1) Unit
                 } catch (timeout: SocketTimeoutException) {
                     fail("a failing candidate was never closed: the listener stopped accepting, or left the socket open: $timeout")
+                } catch (reset: java.net.SocketException) {
+                    // A reset is a close too: the listener closed while our unread garbage was still in
+                    // its receive buffer, which TCP answers with RST rather than FIN. The iOS mirror has
+                    // always counted ECONNRESET as closed; since ADR-030 §1 closes a failed handshake's
+                    // socket from the listener's own worker, this ordering is simply more frequent.
+                    Unit
                 }
             }
         }
 
     private suspend fun connectAndHangUp(port: Int) =
         withContext(Dispatchers.IO) {
-            Socket("127.0.0.1", port).close()
+            Socket(HostileHosts.ATTACKER_HOST, port).close()
         }
 
     private companion object {

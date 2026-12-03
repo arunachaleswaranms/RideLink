@@ -232,7 +232,7 @@ public enum TransferCodec {
     }
 
     private static func matchesBulkTokenFormat(_ s: String) -> Bool {
-        s.count == 64 && s.allSatisfy { $0.isHexDigit && !$0.isUppercase }
+        s.count == 64 && s.allSatisfy { $0.isLowercaseASCIIHexDigit }
     }
 }
 

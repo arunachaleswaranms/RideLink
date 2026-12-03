@@ -31,17 +31,39 @@ public protocol TrustedPeerStore: Sendable {
     /// requires `forget` first, which is a user action.
     func remember(_ peer: TrustedPeer) throws
 
-    /// The explicit user action that makes a re-pair — and a fresh SAS on both screens — possible.
+    /// Refreshes `lastSeenAt` on the record that **still** pins `identitySpkiSha256` for `peerId`, and
+    /// does nothing otherwise. Never creates a record: a refresh that arrives after the user forgot
+    /// the peer must not bring the pin back (SEC-007). Returns whether a record was refreshed.
+    @discardableResult
+    func touch(_ peerId: PeerId, identitySpkiSha256: SpkiHash, lastSeenAtEpochSeconds: Int64) -> Bool
+
+    /// The explicit user action that makes a re-pair — and a fresh SAS on both screens — possible, and
+    /// SEC-007's revocation.
     ///
     /// Removes **only** `peerId`'s record: never another peer's, and never anything that is not a
     /// trusted-peer record (the identity key, the local `peer_id`, the library and settings live
-    /// elsewhere and are not reachable from here). A no-op for an unknown `peerId`.
+    /// elsewhere and are not reachable from here). An unknown `peerId` is `.notStored`, never an error.
     ///
-    /// Throws when the removal could not be made durable, and leaves the record trusted in memory too:
-    /// a forget that silently failed would report success to a user who then trusts a code that was
-    /// never asked for (STATUS §4 problem 126). Production code reaches this only through
-    /// `ControlSessionManager.forgetTrustedPeer`, which serialises it with the trust gate.
-    func forget(_ peerId: PeerId) throws
+    /// The record leaves what this process trusts **first and unconditionally**; only then is the
+    /// removal persisted, and the outcome says whether it was. `.notPersisted` means it may be read
+    /// back after a restart; calling `forget` again retries the write. Nothing is thrown: a forget that
+    /// did not reach storage is reported, never mistaken for success (ADR-012 Amendment A4; Amendment
+    /// A10 reconciles it with Amendment A1's Forget, which is offered only in `IDLE`). Production code
+    /// reaches this only through `ControlSessionManager.forgetTrustedPeer`, which serialises it with the
+    /// trust gate (ADR-012 Amendments A1 and A2).
+    @discardableResult
+    func forget(_ peerId: PeerId) -> ForgetOutcome
+}
+
+/// What `TrustedPeerStore.forget` achieved (SEC-007). Never reported to the user as success unless
+/// `.forgotten`. Mirrors Android's `ForgetOutcome`.
+public enum ForgetOutcome: Sendable, Equatable {
+    /// Removed from memory, and storage no longer holds it.
+    case forgotten
+    /// Nothing was stored for that `peer_id`, in memory or in storage.
+    case notStored
+    /// Removed from memory for this process, but storage could not be rewritten. Retry.
+    case notPersisted
 }
 
 /// Thrown when `remember` would change a stored pin without an explicit `forget`.
@@ -92,8 +114,30 @@ public final class InMemoryTrustedPeerStore: TrustedPeerStore, @unchecked Sendab
         peers[peer.peerId.value] = peer
     }
 
-    public func forget(_ peerId: PeerId) throws {
+    @discardableResult
+    public func touch(_ peerId: PeerId, identitySpkiSha256: SpkiHash, lastSeenAtEpochSeconds: Int64) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        peers.removeValue(forKey: peerId.value)
+        guard let existing = peers[peerId.value], existing.identitySpkiSha256 == identitySpkiSha256 else { return false }
+        peers[peerId.value] = existing.withLastSeen(lastSeenAtEpochSeconds)
+        return true
+    }
+
+    @discardableResult
+    public func forget(_ peerId: PeerId) -> ForgetOutcome {
+        lock.lock(); defer { lock.unlock() }
+        return peers.removeValue(forKey: peerId.value) == nil ? .notStored : .forgotten
+    }
+}
+
+extension TrustedPeer {
+    /// The same record with a new `lastSeenAtEpochSeconds` — the only field a refresh may change.
+    public func withLastSeen(_ lastSeenAtEpochSeconds: Int64) -> TrustedPeer {
+        TrustedPeer(
+            peerId: peerId,
+            identitySpkiSha256: identitySpkiSha256,
+            displayName: displayName,
+            pairedAtEpochSeconds: pairedAtEpochSeconds,
+            lastSeenAtEpochSeconds: lastSeenAtEpochSeconds
+        )
     }
 }

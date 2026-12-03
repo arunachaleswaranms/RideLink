@@ -164,3 +164,14 @@ framing is length-prefixed, so no partial frame can be taken for a whole one.
 of the write's completion, so its keepalive is not exposed to this class (STATUS §4 problem 137).
 The regressions are `WriteStallLivenessTest` (one case per rule, each failing with its rule reverted)
 and `PingWaitersTest`.
+
+## Amendment A4 — 29 November 2026 — the whole TLS handshake has a deadline, and handshakes are admitted under a bound
+
+SEC-004 (STATUS §4 problem 144). The TCP+TLS decision is unchanged. What changes is how a listener
+admits the TLS handshakes in front of it: Android ran each one inside `accept()`, serially, bounded
+only by a 5 s timeout per read, so a host trickling one byte at a time held the listener forever;
+iOS started them serially and kept an unbounded, never-cancelled backlog. Both listeners now
+handshake concurrently under a bound (8 pending, 2 per remote address), with a 5 s deadline on the
+whole handshake and a 5 s bound on waiting for an `accept()` caller, and `close()` drains them all.
+Android's outbound dial gets the same whole-handshake deadline. Full decision:
+[ADR-030 §1](ADR-030-unauthenticated-connection-admission.md). No wire change.

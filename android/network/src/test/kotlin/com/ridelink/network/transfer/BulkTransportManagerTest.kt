@@ -40,17 +40,20 @@ class BulkTransportManagerTest {
     private val bob = TestTlsSupport.freshIdentity()
     private val mallory = TestTlsSupport.freshIdentity() // a third identity, never the expected peer
 
-    private fun manager(identity: TestTlsSupport.TestIdentity) =
-        BulkTransportManager(
-            channel =
-                TlsControlChannel(
-                    identity = identity.identity,
-                    ioDispatcher = Dispatchers.IO,
-                    provider = TestTlsSupport.ConscryptTlsProvider,
-                    secureRandom = SecureRandom(),
-                ),
-            monotonicNowUs = { System.nanoTime() / 1000 },
-        )
+    private fun manager(
+        identity: TestTlsSupport.TestIdentity,
+        acceptDeadlineMs: Long = 30_000L,
+    ) = BulkTransportManager(
+        channel =
+            TlsControlChannel(
+                identity = identity.identity,
+                ioDispatcher = Dispatchers.IO,
+                provider = TestTlsSupport.ConscryptTlsProvider,
+                secureRandom = SecureRandom(),
+            ),
+        monotonicNowUs = { System.nanoTime() / 1000 },
+        acceptDeadlineMs = acceptDeadlineMs,
+    )
 
     private fun chunksOf(vararg data: ByteArray): ChunkSource {
         val index = AtomicLong(0)
@@ -107,7 +110,9 @@ class BulkTransportManagerTest {
     @Test
     fun `client rejects a provider presenting the wrong SPKI`(): Unit =
         runBlocking {
-            val server = manager(mallory) // not the peer bob expects
+            // SEC-005 (ADR-030 §5): the server no longer ends its transfer when bob hangs up without a
+            // token — it keeps waiting for the authorised connection until its deadline, shortened here.
+            val server = manager(mallory, acceptDeadlineMs = SHORT_ACCEPT_DEADLINE_MS) // not the peer bob expects
             val client = manager(bob)
             try {
                 val port = server.ensureListening()
@@ -134,7 +139,10 @@ class BulkTransportManagerTest {
     @Test
     fun `server rejects a connection whose token does not match`() =
         runBlocking {
-            val server = manager(alice)
+            // SEC-005 (ADR-030 §5): the wrong token is refused and the connection closed at once, as
+            // before — but the transfer itself stays open for the authorised connection until its
+            // deadline (shortened here), and only then reports the refusal.
+            val server = manager(alice, acceptDeadlineMs = SHORT_ACCEPT_DEADLINE_MS)
             val client = manager(bob)
             try {
                 val port = server.ensureListening()
@@ -806,6 +814,8 @@ class BulkTransportManagerTest {
         }
 
     private companion object {
+        const val SHORT_ACCEPT_DEADLINE_MS = 1_500L
+
         const val TIMEOUT_MS = 10_000L
         const val SETTLE_MS = 500L
         const val POLL_MS = 5L

@@ -43,7 +43,17 @@ class EnvelopeCodecVectorTest {
                     }
                     EnvelopeCodec.decode(bytes)
                 }
-                else -> fail("vector input has neither body_json nor pad_to_bytes")
+                input.containsKey("nested") -> {
+                    val nested = input["nested"]!!.jsonObject
+                    val charset =
+                        when (val encoding = nested["encoding"]?.jsonPrimitive?.content ?: "utf-8") {
+                            "utf-8" -> Charsets.UTF_8
+                            "utf-16le" -> Charsets.UTF_16LE
+                            else -> fail("unknown nested.encoding $encoding")
+                        }
+                    EnvelopeCodec.decode(buildNestedFrame(nested).toByteArray(charset))
+                }
+                else -> fail("vector input has none of body_json, pad_to_bytes or nested")
             }
 
         val expectDecodes = expected["decodes"]!!.jsonPrimitive.boolean
@@ -76,6 +86,20 @@ class EnvelopeCodecVectorTest {
             for ((key, value) in expectedPayload) {
                 assertEquals(value, envelope.payload[key], "payload.$key mismatch")
             }
+        }
+    }
+
+    /** Implements the nesting recipe documented in protocol/README.md (SEC-001). */
+    private fun buildNestedFrame(nested: JsonObject): String {
+        fun field(name: String) = nested[name]!!.jsonPrimitive.content
+        val count = nested["count"]!!.jsonPrimitive.int
+        val closeCount = nested["close_count"]?.jsonPrimitive?.int ?: count
+        return buildString {
+            append(field("prefix"))
+            repeat(count) { append(field("open")) }
+            append(field("inner"))
+            repeat(closeCount) { append(field("close")) }
+            append(field("suffix"))
         }
     }
 

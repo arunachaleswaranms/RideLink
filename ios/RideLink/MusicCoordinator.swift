@@ -170,7 +170,9 @@ public final class MusicCoordinator {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory())
         let root = support.appendingPathComponent("RideLink/music", isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        // SEC-006: the library database and every imported file sit beneath this one excluded root
+        // (ARCHITECTURE §11 item 8), so `files/` below inherits the exclusion.
+        try DeviceLocalDirectory.prepare(root)
         let musicDirectory = root.appendingPathComponent("files", isDirectory: true)
         try FileManager.default.createDirectory(at: musicDirectory, withIntermediateDirectories: true)
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first

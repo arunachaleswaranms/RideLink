@@ -108,10 +108,12 @@ final class RetiredConnectionPairingTests: XCTestCase {
 
     // MARK: - Harness
 
-    /// One manager, two sessions: first a silent connect with a peer it already trusts (so a
-    /// `ReadFrameBinding` on a genuinely authenticated connection can be parked), then — after that
-    /// link has gone — a first-meeting with an **unknown** peer, which is what puts a live
-    /// `PairingExchange` on the manager for a stale frame to reach.
+    /// One manager, two connections: first a first-meeting with an unknown peer B that drops before
+    /// anyone answers (so a `ReadFrameBinding` on a genuinely retired connection can be parked), then
+    /// — after that link has gone — a first-meeting with a second **unknown** peer, which is what puts
+    /// a live `PairingExchange` on the manager for a stale frame to reach. (Before ADR-030 §2 the
+    /// first connection was an authenticated session with a trusted B; a stranger is now refused in
+    /// that lifetime outright, which `UnsolicitedPairingTests` pins.)
     ///
     /// The unknown peer **dials**; this manager only listens. That makes the surviving connection an
     /// accepted one, so this device is PROTOCOL §4.5's *acceptor*, whose `onLocalDecision` settles
@@ -128,7 +130,13 @@ final class RetiredConnectionPairingTests: XCTestCase {
 
     private func knownPeerThenUnknownPeer(_ body: (Sut) async throws -> Void) async throws {
         let clock = PairingProvenanceClock(1_000_000)
-        let (a, b) = try TestSessions.pairedPeers("aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb")
+        // ADR-030 §2: a listening lifetime that has authenticated a peer belongs to that peer, so the
+        // predecessor that can still precede a live pairing is an *unauthenticated* first meeting —
+        // interrupted by Wi-Fi and retried, or the user's first choice of peer dropping before the
+        // right one connects. Its pre-authentication frames bypass the generation gate exactly as an
+        // authenticated connection's do, so ADR-025 §4's binding is still what refuses them.
+        let a = try TestSessions.unpairedPeer("aaaaaaaaaaaaaaaa")
+        let b = try TestSessions.unpairedPeer("bbbbbbbbbbbbbbbb")
         let c = try TestSessions.unpairedPeer("cccccccccccccccc")
 
         let manager = a.manager(monotonicNowUs: { clock.next() })
@@ -136,18 +144,18 @@ final class RetiredConnectionPairingTests: XCTestCase {
         await session.attach()
         let port = try await manager.startListening(local: a.local)
 
-        // Session 1: the known peer dials, the pin matches, the trust gate passes silently.
-        let knownManager = b.manager(monotonicNowUs: { clock.next() })
-        _ = try await knownManager.startListening(local: b.local)
-        await knownManager.connectTo(host: "127.0.0.1", port: port, local: b.local)
-        try await session.awaitEvent { if case .connected = $0 { return true } else { return false } }
+        // Connection 1: peer B dials and PROTOCOL §4.5 pairing starts — nobody answers.
+        let firstManager = b.manager(monotonicNowUs: { clock.next() })
+        _ = try await firstManager.startListening(local: b.local)
+        await firstManager.connectTo(host: "127.0.0.1", port: port, local: b.local)
+        try await session.awaitEvent { if case .pairingRequired = $0 { return true } else { return false } }
         let captured = await manager.currentReadBinding()
-        let parked = try XCTUnwrap(captured, "session 1 must have a connection")
-        XCTAssertEqual(parked.generation, 1, "session 1 is generation 1")
+        let parked = try XCTUnwrap(captured, "connection 1 must exist")
+        XCTAssertNil(parked.generation, "connection 1 never passed the trust gate")
 
         // The link goes. `endConnection` does not cancel the read loop, which is what leaves a frame
         // already read off connection B still to be dispatched.
-        await knownManager.shutdown()
+        await firstManager.shutdown()
         try await poll { await manager.currentReadBinding() == nil }
 
         // Session 2: an unknown peer dials, so PROTOCOL §4.5 pairing starts here.
@@ -155,7 +163,7 @@ final class RetiredConnectionPairingTests: XCTestCase {
         _ = try await unknownManager.startListening(local: c.local)
         await unknownManager.connectTo(host: "127.0.0.1", port: port, local: c.local)
         _ = try await session.awaitPairingPrompt()
-        try await session.awaitEvent { if case .pairingRequired = $0 { return true } else { return false } }
+        try await poll { session.count(where: { if case .pairingRequired = $0 { return true } else { return false } }) >= 2 }
         // **Both** sides must be armed before the body runs, not just this one. PROTOCOL §4.5 needs
         // two humans, and `confirmPairing` silently returns when there is no exchange to decide
         // about — which is right for production, where a user cannot tap confirm before the six

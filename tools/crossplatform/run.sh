@@ -6,7 +6,10 @@
 # half (`com.ridelink.network.interop.CrossPlatformInteropTest`) as **two processes on one machine**,
 # joined by a real TCP socket carrying the real RideLink protocol: real TLS 1.3 with mutual
 # authentication, real ECDSA P-256 identities, PROTOCOL §4.5's six-digit pairing exchange, real
-# PING/PONG clock sync, and the real Phase 5/Phase 7 relays and codecs on both sides.
+# PING/PONG clock sync, and the real Phase 5/Phase 7 relays and codecs on both sides — and, since
+# the Phase 3B security policy, one real PROTOCOL §8.2 file transfer from the Kotlin provider to the
+# Swift requester over a second SPKI-pinned TLS connection, after two hostile connections (not TLS;
+# TLS with the wrong identity) reach the provider's bulk port first (SEC-005, ADR-030 §5).
 #
 # It then compares the two reports. The sharpest assertion is the six digits: each side derives them
 # from its own TLS exporter, the protocol never compares them (two humans do), so this script is the

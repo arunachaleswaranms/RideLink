@@ -43,7 +43,7 @@ class ManifestMessagesVectorTest {
             }
             checked += 1
         }
-        assertEquals(35, checked, "expected 35 rows")
+        assertEquals(36, checked, "expected 36 rows")
     }
 
     @Suppress("CyclomaticComplexMethod", "LongMethod")

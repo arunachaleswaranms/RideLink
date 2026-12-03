@@ -17,13 +17,28 @@ import Security
 ///
 /// Writes are atomic, because a half-written trust store on a phone that lost power mid-ride would
 /// present as `pin_mismatch` — a security warning for a filesystem event.
+///
+/// SEC-007: a forget leaves `cache` first and unconditionally, and reports whether the file followed
+/// (`ForgetOutcome`); a refresh (`touch`) never creates a record. SEC-009: display names are
+/// re-sanitised on the way in and out, so a record written before that rule is shown by it too.
 public final class FileTrustedPeerStore: TrustedPeerStore, @unchecked Sendable {
     private let url: URL
+    private let beforeWrite: @Sendable () throws -> Void
     private let lock = NSLock()
+    /// The trust in effect for this process.
     private var cache: [String: TrustedPeer]?
+    /// What the file holds. Equal to `cache` except while `beforeWrite` is refusing writes.
+    private var persisted: [String: TrustedPeer]?
 
-    public init(url: URL) {
+    /// - Parameter beforeWrite: run before any write that could add data to the file — in the app,
+    ///   `DeviceLocalDirectory.writeGuard` for `security/` (SEC-006). While it throws, a newly
+    ///   remembered pin is held **in memory only**: this process trusts the peer, nothing new is
+    ///   written to a directory that might be backed up, and the next write retries. The worst
+    ///   outcome is a fresh SAS pairing after a relaunch, which is safe (ADR-012) — unlike failing
+    ///   the pairing, which `PairingExchange` would report as `pin_mismatch`.
+    public init(url: URL, beforeWrite: @escaping @Sendable () throws -> Void = {}) {
         self.url = url
+        self.beforeWrite = beforeWrite
     }
 
     public func byPeerId(_ peerId: PeerId) -> TrustedPeer? {
@@ -50,17 +65,60 @@ public final class FileTrustedPeerStore: TrustedPeerStore, @unchecked Sendable {
             throw PinReplacementRefusedError(peerId: peer.peerId)
         }
         peers[peer.peerId.value] = peer
+        do {
+            try beforeWrite()
+        } catch {
+            cache = peers // SEC-006: trusted for this process, written once the exclusion applies
+            return
+        }
         try persist(peers)
     }
 
-    public func forget(_ peerId: PeerId) throws {
+    @discardableResult
+    public func touch(_ peerId: PeerId, identitySpkiSha256: SpkiHash, lastSeenAtEpochSeconds: Int64) -> Bool {
         lock.lock(); defer { lock.unlock() }
         var peers = load()
-        guard peers.removeValue(forKey: peerId.value) != nil else { return }
-        // Not `try?`: a forget that did not reach the disk must not be reported as one. `persist`
-        // updates the cache only after the write succeeded, so a failure leaves the peer trusted in
-        // memory and on disk alike, and the caller says so (STATUS §4 problem 126).
-        try persist(peers)
+        guard let existing = peers[peerId.value], existing.identitySpkiSha256 == identitySpkiSha256 else { return false }
+        peers[peerId.value] = existing.withLastSeen(lastSeenAtEpochSeconds)
+        cache = peers
+        // A timestamp that did not reach the file changes nothing about trust, and a refresh must not
+        // write a memory-only pin (SEC-006) into a directory that may be backed up.
+        if (try? beforeWrite()) != nil, var onDisk = persisted, onDisk[peerId.value] != nil {
+            onDisk[peerId.value] = peers[peerId.value]
+            if (try? write(onDisk)) != nil { persisted = onDisk }
+        }
+        return true
+    }
+
+    @discardableResult
+    public func forget(_ peerId: PeerId) -> ForgetOutcome {
+        lock.lock(); defer { lock.unlock() }
+        var peers = load()
+        let wasTrusted = peers.removeValue(forKey: peerId.value) != nil
+        // SEC-007: revoked for this process first, unconditionally — before anything can fail.
+        cache = peers
+        let onDisk = persisted?[peerId.value] != nil
+        if !wasTrusted && !onDisk { return .notStored }
+        if !onDisk { return .forgotten } // a memory-only pin (SEC-006): nothing on disk to remove
+        do {
+            try beforeWrite()
+        } catch {
+            // A forget must stay durable even when the exclusion cannot be applied — a forgotten pin
+            // that returned at the next launch would be a security failure, not a privacy one. So
+            // the file is rewritten from what it **already** holds, minus this peer: nothing new is
+            // added, and any pin held only in memory stays out of it.
+            var shrunk = persisted ?? [:]
+            shrunk.removeValue(forKey: peerId.value)
+            guard (try? write(shrunk)) != nil else { return .notPersisted }
+            persisted = shrunk
+            return .forgotten
+        }
+        do {
+            try persist(peers)
+            return .forgotten
+        } catch {
+            return .notPersisted
+        }
     }
 
     private func load() -> [String: TrustedPeer] {
@@ -71,17 +129,23 @@ public final class FileTrustedPeerStore: TrustedPeerStore, @unchecked Sendable {
         let stored = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode([StoredPeer].self, from: $0) } ?? []
         let loaded = Dictionary(uniqueKeysWithValues: stored.compactMap { $0.toDomain() }.map { ($0.peerId.value, $0) })
         cache = loaded
+        persisted = loaded
         return loaded
     }
 
     private func persist(_ peers: [String: TrustedPeer]) throws {
+        try write(peers)
+        persisted = peers
+        cache = peers
+    }
+
+    private func write(_ peers: [String: TrustedPeer]) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(peers.values.map(StoredPeer.init(from:)))
         // .atomic is a temp-file-plus-rename, so a crash mid-write leaves the previous file intact
         // rather than a truncated one.
         try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-        cache = peers
     }
 
     /// The on-disk shape, deliberately separate from `TrustedPeer`. Values are read back as plain
@@ -98,7 +162,7 @@ public final class FileTrustedPeerStore: TrustedPeerStore, @unchecked Sendable {
         init(from peer: TrustedPeer) {
             peerId = peer.peerId.value
             identitySpkiSha256 = peer.identitySpkiSha256.value
-            displayName = peer.displayName
+            displayName = DisplayNamePolicy.sanitize(peer.displayName)
             pairedAtEpochSeconds = peer.pairedAtEpochSeconds
             lastSeenAtEpochSeconds = peer.lastSeenAtEpochSeconds
         }
@@ -108,7 +172,7 @@ public final class FileTrustedPeerStore: TrustedPeerStore, @unchecked Sendable {
             return TrustedPeer(
                 peerId: id,
                 identitySpkiSha256: spki,
-                displayName: displayName,
+                displayName: DisplayNamePolicy.sanitize(displayName),
                 pairedAtEpochSeconds: pairedAtEpochSeconds,
                 lastSeenAtEpochSeconds: lastSeenAtEpochSeconds
             )
@@ -129,8 +193,14 @@ public final class FileTrustedPeerStore: TrustedPeerStore, @unchecked Sendable {
 /// information, and it never appears in an mDNS TXT record (ADR-002 Amendment A1).
 public struct LocalPeerIdStore {
     private let url: URL
+    private let beforeWrite: @Sendable () throws -> Void
 
-    public init(url: URL) { self.url = url }
+    /// - Parameter beforeWrite: as for `FileTrustedPeerStore` (SEC-006). While it throws, a fresh
+    ///   `peer_id` is used for this launch only and not written; the next launch retries.
+    public init(url: URL, beforeWrite: @escaping @Sendable () throws -> Void = {}) {
+        self.url = url
+        self.beforeWrite = beforeWrite
+    }
 
     public func loadOrCreate() -> PeerId {
         if let existing = (try? String(contentsOf: url, encoding: .utf8))?
@@ -139,6 +209,7 @@ public struct LocalPeerIdStore {
             return parsed
         }
         let fresh = Self.generate()
+        guard (try? beforeWrite()) != nil else { return fresh }
         try? Data(fresh.value.utf8).write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         return fresh
     }

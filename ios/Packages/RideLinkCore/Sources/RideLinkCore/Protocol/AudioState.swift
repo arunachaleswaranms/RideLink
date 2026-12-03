@@ -41,7 +41,7 @@ public struct AudioStateEpoch: Hashable, Sendable, CustomStringConvertible {
     }
 
     private static func isValid(_ s: String) -> Bool {
-        s.count == 32 && s.allSatisfy { $0.isHexDigit && !$0.isUppercase }
+        s.count == 32 && s.allSatisfy { $0.isLowercaseASCIIHexDigit }
     }
 }
 

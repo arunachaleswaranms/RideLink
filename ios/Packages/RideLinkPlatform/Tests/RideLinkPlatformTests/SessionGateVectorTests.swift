@@ -2,7 +2,7 @@ import XCTest
 @testable import RideLinkCore
 @testable import RideLinkPlatform
 
-/// Runs `protocol/vectors/session-gate/gate_vectors.json` — the complete 120-row trust-gate table —
+/// Runs `protocol/vectors/session-gate/gate_vectors.json` — the complete 130-row trust-gate table —
 /// against `SessionGate`.
 ///
 /// The mirror is Android's `SessionGateVectorTest`, running the **same file**. A gate that read
@@ -20,7 +20,7 @@ final class SessionGateVectorTests: XCTestCase {
             let expected = try (row["session_event"] as? [String: Any]).map { try sessionEvent($0) }
             XCTAssertEqual(SessionGate.sessionEvent(for: event, status: status), expected, "vector \(name)")
         }
-        XCTAssertEqual(rows.count, 120, "the table is the complete cross-product; a shrunken file is a bug")
+        XCTAssertEqual(rows.count, 130, "the table is the complete cross-product; a shrunken file is a bug")
     }
 
     func testNoRowLetsConnectedMeanPairingSucceeded() throws {
@@ -57,6 +57,8 @@ final class SessionGateVectorTests: XCTestCase {
             return .pairingFailed(code: errorCodePairingRejected)
         case "HandshakeRefused":
             return .handshakeRefused(code: errorCodePinMismatch)
+        case "UnsolicitedHandshakeRefused":
+            return .unsolicitedHandshakeRefused(code: errorCodePinMismatch)
         case "LinkLost":
             // The gate reads only `reason`; the retired generation is receiver-local provenance the
             // session FSM has no use for (STATUS §4 problem 60), so the vectors carry none.

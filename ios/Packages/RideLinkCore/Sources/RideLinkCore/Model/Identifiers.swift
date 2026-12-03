@@ -3,6 +3,22 @@ import Foundation
 /// Matches CLAUDE.md's logging redaction rule: identifiers show only their first 6 characters.
 private let redactedPrefixLen = 6
 
+extension Character {
+    /// SEC-011: exactly the sixteen ASCII characters `0-9` and `a-f` — the `[0-9a-f]` every
+    /// hexadecimal identifier in PROTOCOL is defined over, and the class Android's regexes use.
+    ///
+    /// Not `isHexDigit && !isUppercase`: `isHexDigit` is the Unicode Hex_Digit property, which is
+    /// also true for the fullwidth forms U+FF10–U+FF19, U+FF21–U+FF26 and U+FF41–U+FF46, so a
+    /// fullwidth `peer_id` validated on iOS and was refused on Android
+    /// (`protocol/vectors/hex-identifiers/`). `asciiValue` is nil for anything that is not a single
+    /// ASCII scalar, so a base letter carrying a combining mark is refused too.
+    var isLowercaseASCIIHexDigit: Bool {
+        guard let ascii = asciiValue else { return false }
+        return (UInt8(ascii: "0") ... UInt8(ascii: "9")).contains(ascii)
+            || (UInt8(ascii: "a") ... UInt8(ascii: "f")).contains(ascii)
+    }
+}
+
 /// Durable peer identifier: 16 lowercase hex characters, assigned at pairing.
 ///
 /// `description` is redacted by construction (CLAUDE.md logging rule: peer_id -> first 6 chars),
@@ -24,7 +40,7 @@ public struct PeerId: Hashable, Sendable, CustomStringConvertible {
     public static func parse(_ value: String) -> PeerId? { isValid(value) ? PeerId(value) : nil }
 
     private static func isValid(_ s: String) -> Bool {
-        s.count == 16 && s.allSatisfy { $0.isHexDigit && !$0.isUppercase }
+        s.count == 16 && s.allSatisfy { $0.isLowercaseASCIIHexDigit }
     }
 }
 
@@ -60,7 +76,7 @@ public struct SpkiHash: Hashable, Sendable, CustomStringConvertible {
     private static func isValid(_ s: String) -> Bool {
         guard s.hasPrefix("sha256:") else { return false }
         let hex = s.dropFirst("sha256:".count)
-        return hex.count == 64 && hex.allSatisfy { $0.isHexDigit && !$0.isUppercase }
+        return hex.count == 64 && hex.allSatisfy { $0.isLowercaseASCIIHexDigit }
     }
 }
 
@@ -83,7 +99,7 @@ public struct ConnTiebreak: Hashable, Sendable, CustomStringConvertible {
     public var description: String { "tiebreak:\(value.prefix(redactedPrefixLen))…" }
 
     private static func isValid(_ s: String) -> Bool {
-        s.count == 32 && s.allSatisfy { $0.isHexDigit && !$0.isUppercase }
+        s.count == 32 && s.allSatisfy { $0.isLowercaseASCIIHexDigit }
     }
 }
 
@@ -114,7 +130,7 @@ public struct ContentHash: Hashable, Sendable {
     private static func isValid(_ s: String) -> Bool {
         guard s.hasPrefix("sha256:") else { return false }
         let hex = s.dropFirst("sha256:".count)
-        return hex.count == 64 && hex.allSatisfy { $0.isHexDigit && !$0.isUppercase }
+        return hex.count == 64 && hex.allSatisfy { $0.isLowercaseASCIIHexDigit }
     }
 }
 
@@ -137,7 +153,7 @@ public struct QuickId: Hashable, Sendable {
     private static func isValid(_ s: String) -> Bool {
         guard s.hasPrefix("sha256:") else { return false }
         let hex = s.dropFirst("sha256:".count)
-        return hex.count == 64 && hex.allSatisfy { $0.isHexDigit && !$0.isUppercase }
+        return hex.count == 64 && hex.allSatisfy { $0.isLowercaseASCIIHexDigit }
     }
 }
 
@@ -169,7 +185,7 @@ public struct LocalEntryId: Hashable, Sendable {
         let expectedLengths = [8, 4, 4, 4, 12]
         guard groups.count == expectedLengths.count else { return false }
         return zip(groups, expectedLengths).allSatisfy { group, length in
-            group.count == length && group.allSatisfy { $0.isHexDigit && !$0.isUppercase }
+            group.count == length && group.allSatisfy { $0.isLowercaseASCIIHexDigit }
         }
     }
 }

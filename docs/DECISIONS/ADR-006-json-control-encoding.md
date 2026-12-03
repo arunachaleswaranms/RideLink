@@ -45,3 +45,69 @@ in the system for no benefit.
 **Revisit trigger:** if control-plane bandwidth or parse cost ever shows up in a Phase 5 or 7
 measurement, migrate the envelope to Protobuf behind the existing codec interface. The
 `v` field and the vector suite make that a contained change.
+
+## Amendment A1 — 26 November 2026 — a nesting-depth bound before parsing
+
+**Context.** The security assessment's SEC-001, reproduced against `4104e81` before anything was
+changed: neither platform bounded how deeply a control frame may nest, and both decode it
+recursively. On Android, kotlinx.serialization's `JsonTreeReader` recurses once per nested **array**
+(its object path is not recursive), so a `PING` whose payload is 100 000 nested arrays — 200 KB,
+inside `MAX_CONTROL_FRAME_BYTES` — threw `StackOverflowError`. That is an `Error`, not the
+`SerializationException` `EnvelopeCodec` catches, so it escaped the read loop and the
+`SupervisorJob` app scope, which has no exception handler, and took the process down. On iOS,
+Foundation's parser stops at about 512 levels, but `JSONValue.init(from:)` recursed for every level
+below that, and on a 512 KiB thread — the Swift cooperative pool's size — it died with `SIGBUS` at
+about 250 levels in a debug build and 450 in release: a frame of roughly a kilobyte. Its cost was
+also superlinear (138 ms at 400 levels). The read loop runs before the RideLink trust gate, so any
+host on the Wi-Fi that completes a TLS handshake could do it.
+
+**Decision.**
+
+1. `MAX_JSON_NESTING_DEPTH = 16` (PROTOCOL §1): the most containers that may enclose any point of a
+   frame, the envelope object counting as 1. It is a defensive limit of the same kind as the frame
+   cap, and like it does not move to fit a message.
+2. It is enforced on the **raw** body, before any parser sees it, by one linear, non-recursive pass
+   (`JsonNestingDepth` / `JSONNestingDepth` in `EnvelopeCodec`, mirrored byte for byte) that counts
+   `[`/`{` outside strings. Both platforms decode every control frame through `EnvelopeCodec`, so
+   this is the one choke point. Over the limit is the existing `malformed_frame`: the frame is
+   dropped and the connection survives, as for any other unparseable frame.
+3. iOS's `JSONValue` additionally refuses a *container* deeper than the limit using
+   `decoder.codingPath`, so the type's own recursion is bounded for a caller that does not go through
+   `EnvelopeCodec`. It is a second line, not the mechanism: every wire path is already covered by
+   item 2. Android needs no equivalent, because the only other kotlinx decode in production reads
+   the app's own `trusted_peers.json`, never peer input.
+
+4. *Added by the final acceptance review, 27 November 2026.* The scanner reads UTF-8 bytes, but
+   Foundation's `JSONDecoder` also accepts UTF-16 and UTF-32 and detects the encoding from the
+   bytes. In UTF-16LE, U+5C22 is the bytes `22 5C`, which the scanner reads as a closing quote and a
+   backslash; after that it misreads which brackets are inside strings, and a 501-deep unknown
+   envelope field was **accepted** on iOS (no crash only because Foundation stops at ~512 on its
+   own). iOS `EnvelopeCodec` now refuses any frame containing a `0x00` byte before scanning: every
+   UTF-16/UTF-32 JSON text has one (each ASCII character is padded with it) and a UTF-8 JSON text
+   never does. Android decodes explicitly as UTF-8, so its scanner and parser always read the same
+   text; it refused both new vector rows unchanged.
+
+**Why 16.** The real maximum, measured over every shared vector set rather than assumed, is **5**:
+`STATE_SNAPSHOT`'s `payload.queue.items[]{…}`. (The assessment's figure of 4 counts from the
+payload object; the envelope adds one.) 16 leaves 11 levels for fields a later v1 peer may add,
+which PROTOCOL §2 rule 1 obliges a receiver to tolerate, and keeps the decoders' recursion trivially
+shallow. A limit at 4 or 5 would have refused `STATE_SNAPSHOT` or left no room for rule 1.
+
+**Alternatives rejected.**
+
+- *Catching `StackOverflowError` around the parse.* The JVM does not guarantee a usable state after
+  one, iOS has no equivalent at all, and it is the parser's recursion that is the defect.
+- *A `CoroutineExceptionHandler` on Android's app scope instead.* It would turn a crash into a read
+  loop that silently stops — no `LinkLost`, no teardown — and would also swallow every unrelated
+  defect that currently fails loudly (STATUS §4 problem 111's residual). It was considered as defence
+  in depth for this change and **not added**; whether the process should survive an uncaught
+  coroutine failure is a separate lifecycle decision (ADR-026's territory), not part of SEC-001.
+- *A non-recursive parser.* A dependency change on both platforms for a limit the protocol never
+  needs to exceed.
+
+**Consequences.** No field, value or existing bound changed and no valid v1 frame is refused, so no
+peer built from this repository is affected (PROTOCOL §2 rule 4a). Fourteen rows in
+`protocol/vectors/envelope/` pin the limit, the scanner's string handling and the UTF-8-only rule on
+both platforms;
+`JsonNestingDepthTest` (Android, 256 KiB thread) and `JSONNestingDepthTests` (iOS, 512 KiB thread)
+pin that the attack is refused on a small stack, and each was shown to fail with its defence removed.

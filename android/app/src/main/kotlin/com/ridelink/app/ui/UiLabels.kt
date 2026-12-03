@@ -103,11 +103,14 @@ internal fun securityAlertExplanation(code: String): String =
         "pin_mismatch" ->
             "The other phone's identity key has changed. That happens after a reinstall — but it is " +
                 "also what an impersonation attempt looks like. RideLink will not reconnect until you " +
-                "forget this phone under Paired phones, on both phones, and pair again with a new code."
+                "forget this phone under Paired phones, on both phones, and pair again, comparing the six digits."
         "certificate_invalid" ->
             "The other phone's certificate is outside its validity window. Check the date and time on both phones."
         "identity_mismatch" ->
             "The other phone's stated identity did not match its certificate. The connection was refused."
+        "untrusted_peer" ->
+            "These two phones are not paired with each other. To pair a new phone, tap Pair a new phone " +
+                "on the phone that is already paired with another one."
         else -> "The connection was refused."
     }
 

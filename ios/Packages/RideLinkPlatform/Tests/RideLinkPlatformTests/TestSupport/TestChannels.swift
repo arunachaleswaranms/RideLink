@@ -94,6 +94,14 @@ struct TestPeer {
         TestTlsSupport.channel(identity, connectTimeoutMs: connectTimeoutMs)
     }
 
+    /// The same channel with ADR-030's listener deadlines shortened, for tests that wait them out.
+    func channel(handshakeDeadlineMs: Int64, handoffDeadlineMs: Int64? = nil) -> TlsControlChannel {
+        TlsControlChannel(
+            identity: identity,
+            handshakeDeadlineMs: handshakeDeadlineMs,
+            handoffDeadlineMs: handoffDeadlineMs ?? handshakeDeadlineMs)
+    }
+
     /// - Parameter connectTimeoutMs: bounds each dial. It reaches the **channel**, which is what
     ///   opens the socket. That matters on Apple platforms specifically: `NWConnection` reports a
     ///   refused connection as `.waiting` rather than `.failed` and will retry on its own
@@ -106,14 +114,18 @@ struct TestPeer {
     func manager(
         monotonicNowUs: @escaping @Sendable () -> Int64,
         connectTimeoutMs: Int64 = 5000,
-        channelOverride: (any ControlChannel)? = nil
+        channelOverride: (any ControlChannel)? = nil,
+        pairingDeadlineMs: Int64 = ConnectionAdmission.pairingDeadlineMs,
+        pairingModeWindowMs: Int64 = ConnectionAdmission.pairingModeWindowMs
     ) -> ControlSessionManager {
         ControlSessionManager(
             localPeerId: peerId,
             channel: channelOverride ?? channel(connectTimeoutMs: connectTimeoutMs),
             trustedPeers: trustedPeers,
             monotonicNowUs: monotonicNowUs,
-            nowEpochSeconds: { TestTlsSupport.nowEpochSeconds }
+            nowEpochSeconds: { TestTlsSupport.nowEpochSeconds },
+            pairingDeadlineMs: pairingDeadlineMs,
+            pairingModeWindowMs: pairingModeWindowMs
         )
     }
 

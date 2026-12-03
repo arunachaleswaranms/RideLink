@@ -16,6 +16,7 @@ import com.ridelink.core.model.DiscoveredPeer
 import com.ridelink.core.protocol.AudioStateEpoch
 import com.ridelink.core.protocol.AudioStateMessage
 import com.ridelink.core.protocol.AudioStatePublisher
+import com.ridelink.core.security.ForgetOutcome
 import com.ridelink.core.security.ForgetPeerPolicy
 import com.ridelink.core.security.TrustedPeer
 import com.ridelink.core.security.TrustedPeerStore
@@ -48,7 +49,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import java.io.IOException
 import com.ridelink.network.control.LinkLossReason as ControlLinkLossReason
 
 /**
@@ -124,21 +124,26 @@ interface RideSegmentOwner {
     fun endRideSegment(rideEpoch: Long): RideBoundaryOutcome
 }
 
-/** What [SessionCoordinator.forgetPeer] did (STATUS §4 problem 126). Mirrors iOS's `ForgetPeerResult`. */
+/**
+ * What [SessionCoordinator.forgetPeer] did (STATUS §4 problem 126, SEC-007; ADR-012 Amendment A10). Mirrors iOS's
+ * `ForgetPeerResult`. Never reported to the user as done unless [FORGOTTEN].
+ */
 enum class ForgetPeerResult {
-    /** The pin is gone; the next connection to that phone pairs afresh with a six-digit code. */
+    /** The pin is gone from memory and from storage; the next connection to that phone pairs afresh with a six-digit code. */
     FORGOTTEN,
+
+    /** Nothing was stored for that phone. */
+    NOT_STORED,
+
+    /**
+     * The pin is gone from what this process trusts, but storage could not be rewritten: the phone may be trusted
+     * again after RideLink restarts. Calling [SessionCoordinator.forgetPeer] again retries the write.
+     */
+    NOT_PERSISTED,
 
     /** A session is not `IDLE`. Nothing changed; the user ends the session first. */
     REFUSED_SESSION_ACTIVE,
-
-    /** The store could not make the removal durable. Nothing changed; the phone is still trusted. */
-    FAILED,
 }
-
-/** Most recently seen first, so the phone the user rides with is at the top of the list. */
-private fun TrustedPeerStore.sortedForDisplay(): List<TrustedPeer> =
-    all().sortedWith(compareByDescending<TrustedPeer> { it.lastSeenAtEpochSeconds }.thenBy { it.peerId.value })
 
 /**
  * What an End Ride boundary did when it reached the one owner of ride-segment playback authority
@@ -239,41 +244,42 @@ class SessionCoordinator(
     /** This device's own `identity_spki_sha256`, redacted to 6 hex for display (ARCHITECTURE §11). */
     val localIdentityPrefix: String = localIdentity.identitySpkiSha256.toString()
 
-    private val _securityAlert = MutableStateFlow<String?>(null)
+    private val security = SecuritySurface(trustedPeers)
 
     /**
      * A refused handshake the user needs to see rather than a transient failure to retry.
      * `pin_mismatch` above all: ADR-012 requires it to surface as a security warning and never to
-     * be auto-resolved by re-pairing.
+     * be auto-resolved by re-pairing. What reaches this, and what a repeat is suppressed by, is
+     * [SecurityAlertGate]'s decision (ADR-012 Amendment A3), never this class's.
      */
-    val securityAlert: StateFlow<String?> = _securityAlert.asStateFlow()
+    val securityAlert: StateFlow<String?> = security.alert
+
+    /** Unsolicited handshake refusals this discovery session that were counted but not shown. */
+    val suppressedUnsolicitedAlerts: Int get() = security.suppressedUnsolicited
 
     /** The user's answer on the pairing screen. Both peers must answer before any pin is written. */
     fun confirmPairing(accepted: Boolean) {
         controlSessionManager.confirmPairing(accepted)
     }
 
-    private val _trustedPeerList = MutableStateFlow(trustedPeers.sortedForDisplay())
-
     /**
-     * The phones this one trusts, for the *Paired phones* list (STATUS §4 problem 126). A projection
-     * of [TrustedPeerStore], refreshed whenever this coordinator changes the store, and never a second
-     * source of trust: the pin check reads the store, not this list.
-     */
-    val trustedPeerList: StateFlow<List<TrustedPeer>> = _trustedPeerList.asStateFlow()
-
-    /**
-     * The user's confirmed *Forget peer* (ADR-012 Amendment A1, STATUS §4 problem 126): the only
-     * recovery ADR-012, ARCHITECTURE §4.3 and PROTOCOL §4.5.3 allow from a genuine key change or a
-     * `pin_mismatch`.
+     * The user's confirmed *Forget peer* (ADR-012 Amendments A1 and A4, reconciled by Amendment A10; STATUS §4
+     * problem 126, SEC-007): the only recovery ADR-012, ARCHITECTURE §4.3 and PROTOCOL §4.5.3 allow from a genuine
+     * key change or a `pin_mismatch`.
      *
-     * Removes **only** [peer]'s pin. The identity key, the local `peer_id`, the music library,
-     * settings and every other peer's record are untouched — this class has no path to any of them
-     * through here. The next connection to that phone is a first meeting: PROTOCOL §4.5's six digits,
-     * compared and confirmed on both screens, before anything is trusted again.
+     * Removes **only** [peer]'s pin. The identity key, the local `peer_id`, the music library, settings and every
+     * other peer's record are untouched — this class has no path to any of them through here. The next connection
+     * to that phone is a first meeting: PROTOCOL §4.5's six digits, compared and confirmed on both screens, before
+     * anything is trusted again; forgetting the last phone restores the first-meeting behaviour (ADR-030
+     * Amendment A2).
      *
-     * Refused outside `IDLE` ([ForgetPeerPolicy]): a live session is ended with [endSession], whose
-     * single teardown owner is the one way a session ends (ADR-026), never by a forget.
+     * Refused outside `IDLE` ([ForgetPeerPolicy]): a live session is ended with [endSession], whose single teardown
+     * owner is the one way a session ends (ADR-026), never by a forget — so nothing here ends a session.
+     *
+     * In `IDLE` the pin leaves what this process trusts first and unconditionally, through
+     * [ControlSessionManager.trustGate] (serialised with the trust gate), and the result says whether storage
+     * followed, so the UI never reports a forget as done when it is not: [ForgetPeerResult.NOT_PERSISTED] means
+     * the phone is untrusted now but may be trusted again after a restart, and calling this again retries the write.
      */
     fun forgetPeer(peer: TrustedPeer): ForgetPeerResult {
         val status = _state.value.status
@@ -281,23 +287,60 @@ class SessionCoordinator(
             logger.warn("SessionCoordinator", "forget ${peer.peerId} refused in $status: end the session first")
             return ForgetPeerResult.REFUSED_SESSION_ACTIVE
         }
-        val result =
-            try {
-                controlSessionManager.trustGate.forget(peer.peerId)
-                logger.info("SessionCoordinator", "forgot ${peer.peerId} (${peer.identitySpkiSha256}); next connection pairs afresh")
-                // The alert was about this pin; with the pin gone it describes nothing.
-                _securityAlert.value = null
-                ForgetPeerResult.FORGOTTEN
-            } catch (failure: IOException) {
-                logger.warn("SessionCoordinator", "forget ${peer.peerId} failed to persist: ${failure.javaClass.simpleName}")
-                ForgetPeerResult.FAILED
-            }
-        _trustedPeerList.value = trustedPeers.sortedForDisplay()
-        return result
+        val outcome = controlSessionManager.trustGate.forget(peer.peerId)
+        security.trustChanged()
+        // The alert was about this pin; with the pin gone from what this process trusts it describes nothing.
+        security.alerts { dismiss() }
+        logger.info("SessionCoordinator", "forgot ${peer.peerId} (${peer.identitySpkiSha256}): $outcome")
+        return when (outcome) {
+            ForgetOutcome.FORGOTTEN -> ForgetPeerResult.FORGOTTEN
+            ForgetOutcome.NOT_STORED -> ForgetPeerResult.NOT_STORED
+            ForgetOutcome.NOT_PERSISTED -> ForgetPeerResult.NOT_PERSISTED
+        }
     }
 
+    /**
+     * The phones this one trusts, for the *Paired phones* list (STATUS §4 problem 126, SEC-007): most recently seen
+     * first. A projection of [TrustedPeerStore] held by [SecuritySurface], refreshed whenever this coordinator
+     * changes the store, and never a second source of trust: the pin check reads the store, not this list. Names
+     * are already sanitised (SEC-009).
+     */
+    val trustedPeerList: StateFlow<List<TrustedPeer>> = security.trustedPeerList
+
     fun dismissSecurityAlert() {
-        _securityAlert.value = null
+        security.alerts { dismiss() }
+    }
+
+    /**
+     * Whether any trusted peer is stored. While one is, an unknown phone is refused unless the user
+     * explicitly opens pairing mode ([setPairingMode]); with none, a first meeting is unchanged
+     * (ADR-030 Amendment A2).
+     */
+    val hasTrustedPeer: StateFlow<Boolean> = security.hasTrustedPeer
+
+    /** Whether the explicit "Pair a new phone" is open right now (ADR-030 Amendment A2). */
+    val pairingModeOpen: StateFlow<Boolean> = controlSessionManager.pairingModeOpen
+
+    /**
+     * The user's explicit "Pair a new phone" ([open] true) and its Cancel ([open] false) (ADR-030 Amendment A2).
+     *
+     * Opening is legal only while discovering, because only then does no peer own this discovery session. It opens
+     * pairing mode for one pairing and at most two minutes, and dials the first discovered phone again: the new
+     * phone's own dial may already have been refused before the user tapped this, and nothing else would retry it.
+     * A trusted peer still connects silently; a stored pin is never replaced. Closing is legal at any time; a pairing
+     * the mode already admitted finishes, or is rejected, on its own prompt. (iOS keeps the two as `pairNewPhone()`
+     * and `cancelPairNewPhone()`; one entry point here keeps this class inside detekt's `TooManyFunctions` bound.)
+     */
+    fun setPairingMode(open: Boolean) {
+        when {
+            !open -> controlSessionManager.setPairingMode(open = false)
+            _state.value.status != SessionStatus.DISCOVERING -> Unit
+            controlSessionManager.setPairingMode(open = true) -> {
+                logger.info("SessionCoordinator", "pairing mode opened by the user")
+                connectAttempted = false
+                _discoveredPeers.value.firstOrNull()?.let { maybeConnect(it) }
+            }
+        }
     }
 
     private val _voiceDiagnostics = MutableStateFlow(VoiceDiagnostics())
@@ -680,6 +723,8 @@ class SessionCoordinator(
         if (retireHere) retireSession(SessionEnd.DISCOVERY_RESTART)
         val previousSession = teardown.pending
         connectAttempted = false
+        // ADR-012 Amendment A3: one more unsolicited alert per class for the new discovery session.
+        security.alerts { newDiscoverySession() }
         _discoveredPeers.value = emptyList()
         _discoveryCount.value = 0
         // PROTOCOL §4.4's revision is per sender per **session**, so a new discovery session restarts
@@ -897,19 +942,27 @@ class SessionCoordinator(
                 logger.info("SessionCoordinator", "pairing required with ${event.remotePeerId}")
             is ControlEvent.PairingSucceeded -> {
                 // PairingExchange already wrote the pin, exactly once and only after both users
-                // confirmed; this refreshes `last_seen_at` on that same record (TrustedPeerStore
-                // refuses to replace a pin, so it can never become a second, different one).
-                trustedPeers.remember(event.peer.copy(lastSeenAtEpochSeconds = environment.nowEpochSeconds()))
-                _trustedPeerList.value = trustedPeers.sortedForDisplay()
+                // confirmed; this refreshes `last_seen_at` on that same record. `touch`, never
+                // `remember`: this event is consumed asynchronously, and if the user forgot the phone
+                // in between, a `remember` here would bring the revoked pin back (SEC-007).
+                trustedPeers.touch(event.peer.peerId, event.peer.identitySpkiSha256, environment.nowEpochSeconds())
+                security.trustChanged()
                 logger.info("SessionCoordinator", "paired with ${event.peer.peerId} (${event.peer.identitySpkiSha256})")
             }
-            is ControlEvent.PairingFailed -> _securityAlert.value = event.code
+            is ControlEvent.PairingFailed -> security.alerts { solicited(event.code) }
             is ControlEvent.HandshakeRefused -> {
                 // pin_mismatch is the one that must never be quietly retried (ADR-012): it means
                 // the key behind a familiar peer_id changed, which is either a reinstall or an
-                // attack, and only the user can tell those apart.
-                _securityAlert.value = event.code
+                // attack, and only the user can tell those apart. This phone's own dial, so always
+                // a candidate for the screen.
+                security.alerts { solicited(event.code) }
                 logger.warn("SessionCoordinator", "handshake refused: ${event.code}")
+            }
+            is ControlEvent.UnsolicitedHandshakeRefused -> {
+                // A connection that reached this phone (ADR-012 Amendment A3): logged and counted
+                // every time, shown at most once per class per discovery session, never a transition.
+                security.alerts { unsolicited(event.code) }
+                logger.warn("SessionCoordinator", "inbound handshake refused: ${event.code}")
             }
             is ControlEvent.Connected -> {
                 attachVoice(event.isLocalLeader, event.authGeneration)

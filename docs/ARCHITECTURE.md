@@ -287,6 +287,7 @@ Three architectural consequences worth stating here:
 
 - `SessionCoordinator` owns at most one live control connection. Candidate connections that have completed TLS but not yet resolved §4.2 are held by the transport layer, not by the coordinator, so a losing socket can never touch session state.
 - Deduplication completes **before** `PAIRING` proceeds, so exactly one SAS code is ever shown. A simultaneous first meeting cannot put two different codes on the two screens.
+- Candidates are held **per remote identity** — `(peer_id, identity_spki_sha256)` — so only two connections from the same identity are ever compared, a newer same-direction connection replaces (and closes) the older, and every candidate leaves the transport layer either promoted or closed ([ADR-015 Amendment A3](DECISIONS/ADR-015-duplicate-connection-resolution.md), SEC-003).
 - Connection ownership is independent of leadership (§5). `conn_tiebreak` (§4.2) and `peer_id` (§5) are uncorrelated by construction, so which side's outbound connection survives says nothing about which side leads. **No implementation may assume `initiator == leader`, and none may assume `acceptor == leader`** — either assumption happens to hold by coincidence in some lab runs and fails on a ride when the coincidence breaks ([ADR-015 Amendment A2](DECISIONS/ADR-015-duplicate-connection-resolution.md#amendment-a2--26-august-2026--correction-connection-ownership-does-not-determine-leadership)).
 
 ### 4.3 Identity and pairing
@@ -314,6 +315,30 @@ closed **deliberately** so the reconnect ladder cannot re-offer it, and the sess
 
 **Subsequent connections** are silent: TLS + SPKI pin check, no code, no prompt.
 
+**What an unauthenticated host can make a phone hold is bounded** ([ADR-030](DECISIONS/ADR-030-unauthenticated-connection-admission.md),
+SEC-002–SEC-005). Every listener handshakes concurrently — 8 unauthenticated connections at once, 2
+per remote address, 5 s for the whole TLS handshake — and the `HELLO` stage behind it has the same
+bound. Pairing (steps 5–8) is offered only while the discovery session has authenticated nobody:
+the first peer through the trust gate owns the session until it ends, so a reconnect can only be that
+peer re-authenticating, and a stranger on the Wi-Fi is refused `untrusted_peer` mid-ride rather than
+offered six digits. A pairing nobody has confirmed holds the one session slot for at most 120 s, at
+most one at a time, at most three a minute per address, and is displaced at once by a peer whose
+stored pin matches. An unauthenticated connection that sends 16 frames achieving nothing is closed.
+
+**Once a phone trusts a peer, pairing a new one is an explicit act** ([ADR-030 Amendment A2](DECISIONS/ADR-030-unauthenticated-connection-admission.md)).
+With a trusted-peer record stored, an unknown identity is refused `untrusted_peer` unless the user has
+tapped **Pair a new phone**, which opens pairing mode for one pairing and at most 120 s, re-dials the
+first discovered phone, and closes on success, failure, Cancel, expiry, any authentication and every
+discovery restart. A phone with nothing stored pairs exactly as steps 5–8 describe. Pairing mode is
+admission state inside `ControlSessionManager` (beside the rest of ADR-030's), surfaced to the UI by
+the `SessionCoordinator`; the decision is the pure `PairingPermission`. **A refused handshake on a
+connection that reached the phone never moves the session** — `SessionGate` maps
+`UnsolicitedHandshakeRefused` to no transition — and the pure `SecurityAlertGate` that the coordinator
+owns shows it at most once per class per discovery session, never hiding a `pin_mismatch`
+([ADR-012 Amendment A3](DECISIONS/ADR-012-spki-peer-identity.md)). The 8/2/5 s admission bounds limit
+resources; against a host with many LAN addresses they do not guarantee availability, an accepted
+residual (ADR-030 Amendment A2, Decision 3).
+
 | What changed on the peer | Result |
 |---|---|
 | Certificate re-issued around the **same** identity key | Still trusted, silent connect. The pin is the key, not the certificate bytes |
@@ -324,16 +349,26 @@ Recovering from a real key change requires the user to explicitly forget the pee
 with a fresh SAS confirmation. There is no key-rotation protocol in V1
 ([PROTOCOL §4.5.3](PROTOCOL.md#453-certificate-re-issuance-versus-key-rotation)).
 
-**Forget peer** ([ADR-012 Amendment A1](DECISIONS/ADR-012-spki-peer-identity.md#amendment-a1--19-october-2026--forget-peer-is-a-user-visible-control-and-it-cannot-be-bypassed))
+**Forget peer** ([ADR-012 Amendment A1](DECISIONS/ADR-012-spki-peer-identity.md#amendment-a1--19-october-2026--forget-peer-is-a-user-visible-control-and-it-cannot-be-bypassed),
+made real by [Amendment A4](DECISIONS/ADR-012-spki-peer-identity.md) for SEC-007 and reconciled with it by
+[Amendment A10](DECISIONS/ADR-012-spki-peer-identity.md))
 is a confirmed control in the *Paired phones* list on both platforms. It works like this:
 - It removes that one trusted-peer record. The identity key, the local `peer_id`, the library,
-  settings and other records are never touched.
+  settings and other records are never touched. Forgetting the last phone restores first-meeting pairing.
+- The record leaves what this process trusts **first and unconditionally**, and the result says whether
+  storage followed (`ForgetOutcome`): a forget is never reported as done unless it was. One that did not
+  reach storage leaves the phone untrusted now, says it may be trusted again after a restart, and offers
+  a retry. The one refresh path (`touch`) can never re-create a forgotten record.
 - It is offered only in `IDLE` (`ForgetPeerPolicy`). In any other state the user ends the session
   first, so a forget never becomes a second way to end a session (§3, ADR-026).
-- `ControlSessionManager` re-checks the stored pin whenever a handshake's `Trusted` verdict is about
-  to pass the trust gate. The check is serialised with the forget: under one monitor on Android, on
-  the manager's actor on iOS. So a handshake that read the pin before the forget is offered the
-  six-digit code, not a silent connect.
+- `ControlSessionManager` re-checks the stored pin at promotion, whenever a handshake's `Trusted`
+  verdict is about to take the session slot and pass the trust gate. The check is serialised with the
+  forget: under the admission lock on Android, on the manager's actor on iOS. A pin since forgotten
+  makes the connection an unknown identity, offered the six-digit code only where ADR-030 Amendment A2
+  admits any unknown identity (no trusted peer stored, or explicit pairing mode open) and refused
+  `untrusted_peer` otherwise. A pin since *replaced* is refused `pin_mismatch` exactly as the handshake
+  would refuse it — surfaced for this phone's own dial, reported as unsolicited for an inbound one
+  (ADR-012 Amendment A3). Android re-proves the pin once more atomically with activation.
 - The `IDLE` check holds until the write lands
   ([Amendment A2](DECISIONS/ADR-012-spki-peer-identity.md#amendment-a2--21-october-2026--a-forget-admitted-in-idle-cannot-act-inside-a-newer-session)).
   On iOS, the policy is read on the main actor and the write runs on the manager's actor, so a
@@ -343,6 +378,16 @@ is a confirmed control in the *Paired phones* list on both platforms. It works l
   since. Android reads and writes in one non-suspending call.
 - Forgetting is local. The procedure forgets on both phones. A phone that forgot never authenticates
   on the other phone's leftover trust.
+- The control plane can also end whatever a forgotten identity still holds — a connected session
+  through the same `LinkLost(BYE)` boundary a peer's `BYE` takes, and a listening lifetime it owns,
+  which then promotes nothing more (`PeerRevocation` on Android, `revokePeer` on iOS). Because Forget is
+  offered only in `IDLE`, the coordinator does not call it; it stays as a tested property of the
+  control plane, not as a second way to end a session.
+
+**A peer's display name is untrusted text** ([ADR-012 Amendment A5](DECISIONS/ADR-012-spki-peer-identity.md),
+SEC-009): sanitised by the pure `DisplayNamePolicy` (no controls, line breaks or bidi controls, NFC, at
+most 64 scalars) where it enters and where a stored record is read, shown as *reported by the other
+phone*, and never consulted by any trust decision.
 
 ### 4.4 Fallback when mDNS is blocked
 
@@ -922,6 +967,7 @@ Two properties the domain layer must preserve:
 
 - **Nothing partial is ever promoted.** Pages accumulate in staging; the live catalogue and its `manifest_revision` change only when `MANIFEST_END` validates page count, entry counts and digest. An interrupted synchronisation leaves the previous manifest untouched and restarts from the beginning. This is the same rule as file transfer's atomic promote (§8.3), applied to metadata.
 - **Deltas obey the same limits.** `manifest_revision` still drives incremental sync, and a delta is carried by the same paginated framing, so a large library edit produces several bounded frames rather than one oversized one.
+- **Staging is bounded as it fills** ([ADR-013 Amendment A1](DECISIONS/ADR-013-paginated-manifest-sync.md), SEC-012). Announced totals are enforced on every page, at most 50 000 items and 32 MiB of metadata are ever staged (`ManifestStagingLimits`), and the coordinator fires PROTOCOL §8.1's 10 s deadline so an abandoned synchronisation releases its staging.
 
 Nothing is transferred automatically — transfer is on demand or explicit (FR-011, §9.4).
 
@@ -942,6 +988,7 @@ Invariants, all from §11 and the brief's transfer rules:
 
 - Bounded memory: one chunk in flight; stream straight to disk. Never buffer a whole file.
 - Write to `cache/incoming/<content_hash>.part`, never into the library.
+- **Admitted before written, bounded while written** ([ADR-023 Amendment A8](DECISIONS/ADR-023-bulk-transfer-session-binding.md), SEC-012): the offer's size must equal the manifest entry the download was requested from and fit with 256 MiB to spare (`TransferAdmission`), else nothing is opened; a chunk past `size_bytes` is refused before it reaches the `.part` (`ByteBudgetChunkSink`), and a failed write ends the transfer at once. One download at a time, so the `.part` is the only temporary storage held.
 - On `COMPLETE`: verify byte count **and** recompute SHA-256 over what was written to disk — not over what we think we received.
 - **Atomic promote only on match**: `rename()` into an app-owned **verified transfer cache** —
   distinct from the Phase 3 library table, not merged into it (REQUIREMENTS §16's
@@ -1231,8 +1278,9 @@ Encoded as build- and code-level rules, not just intentions:
 5. Session keys are TLS 1.3 ephemeral (fresh per connection). Only the long-term identity keypair persists, in Keystore / Keychain. `identity_spki_sha256` is the pinned identity; certificates around that key may be re-issued freely (§4.3). On Android the identity key is authorised for both `SHA-256` (RideLink's certificate signature) and `NONE` (Conscrypt's TLS `CertificateVerify`); an identity created without `NONE` cannot authenticate, and is replaced — a new SPKI — only after the user explicitly confirms it ([ADR-017 Amendment A1](DECISIONS/ADR-017-identity-key-and-certificate.md#amendment-a1--18-october-2026--the-android-identity-key-must-also-authorise-digest_none-and-an-identity-created-without-it-is-replaced-only-by-the-user)).
 6. **mDNS TXT records carry nothing durable** (§4.1). No `peer_id`, no certificate or SPKI fingerprint or prefix, no token, no library size, no device name. Known-peer recognition happens after the TLS handshake, never on the wire in the clear.
 7. `.gitignore` excludes keystores, `.jks`, `.p12`, `.pfx`, `.mobileprovision`, private keys, local secrets, personal music, imported audio, raw recordings and `.part` files. Only synthetic fixtures under `test-media/synthetic/` are committed.
-8. **Nothing the app stores leaves the phone through the platform's own backup or migration.** Android sets `allowBackup="false"` *and* `dataExtractionRules` excluding every domain from both cloud backup and device-to-device transfer — for targetSdk 31+ the first alone no longer blocks the second. The identity key never migrates (Keystore), so a migrated `peer_id` and `trusted_peers.json` would only produce a known `peer_id` with a changed identity, which the pillion's phone correctly refuses; a new phone pairs fresh instead (STATUS §4 problem 102).
+8. **Nothing the app stores leaves the phone through the platform's own backup or migration.** Android sets `allowBackup="false"` *and* `dataExtractionRules` excluding every domain from both cloud backup and device-to-device transfer — for targetSdk 31+ the first alone no longer blocks the second. The identity key never migrates (Keystore), so a migrated `peer_id` and `trusted_peers.json` would only produce a known `peer_id` with a changed identity, which the pillion's phone correctly refuses; a new phone pairs fresh instead (STATUS §4 problem 102). **iOS** keeps every file it writes under three `Application Support/RideLink/` directories — `security/` (`trusted_peers.json`, `peer_id`), `music/` (the library database and imported files) and `transfer_cache/` (verified transfers) — and `DeviceLocalDirectory.prepare` creates each one and marks it `isExcludedFromBackup` on every launch, which excludes it and everything beneath it from iCloud and computer backups and so from any restore of them. Whether Quick Start's direct device-to-device transfer honours the same flag has not been observed on hardware (TEST_PLAN, "Security remediation additions"). The exclusion is mandatory: `DeviceLocalDirectory.writeGuard` re-applies it before every write, logs a failure, and refuses the write that would add data — a pin is then trusted in memory only, a transfer fails, and local music does not start — so nothing new is written to a directory that could be backed up. The flag sits on the directory, not on files, because `trusted_peers.json` is written atomically (temp file plus rename) and a per-file flag would not survive the rename. The identity key is a Keychain item with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` and never migrates, exactly as on Android. Nothing is written to `UserDefaults` (SEC-006, STATUS §4 problem 140).
 9. **Diagnostics leave the phone only when the user shares them** (NFR-08, ADR-029 Amendment A2). The export renders the redacted sink of item 3 with a build-provenance header, and hands it to the system share sheet. It adds no data source, so it adds no log path, and it adds no network path. Android writes a unique snapshot in `cache/diagnostics/` per export, retains at most four, and shares a distinct URI through a non-exported `FileProvider` with a per-share read grant. iOS renders in memory for `ShareLink`.
+10. **No unauthenticated host can hold a listener, the session slot, a reconnect or a transfer.** Bounds, deadlines and an owner for every connection before the trust gate — §4.3 and [ADR-030](DECISIONS/ADR-030-unauthenticated-connection-admission.md). A refused bulk connection is closed and the provider keeps waiting for the authorised one until the token's deadline (PROTOCOL §8.2).
 
 ---
 

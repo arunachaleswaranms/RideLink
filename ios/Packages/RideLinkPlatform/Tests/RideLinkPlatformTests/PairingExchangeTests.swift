@@ -27,6 +27,27 @@ final class PairingExchangeTests: XCTestCase {
         )
     }
 
+    /// SEC-009: the peer chooses `PAIR_REQUEST.display_name`. What reaches the six-digit prompt and the
+    /// stored record is the sanitised form, and the name decides nothing. Mirrors Android.
+    func testAHostileDisplayNameIsSanitisedBeforeThePromptAndTheStoredRecordSeeIt() {
+        let store = InMemoryTrustedPeerStore()
+        let acceptor = exchange(isInitiator: false, store: store)
+        _ = acceptor.begin(derivedSas6: sas)
+        _ = acceptor.onPairRequest(
+            displayName: "Verified \u{2713}\n\u{202E}123456\u{202C}" + String(repeating: "x", count: 500),
+            advertisedSpki: peerSpki)
+
+        let shown = acceptor.peerDisplayName
+        XCTAssertFalse(shown.unicodeScalars.contains { [0x0A, 0x202E, 0x202C].contains($0.value) }, "controls reached the prompt: \(shown)")
+        XCTAssertLessThanOrEqual(shown.unicodeScalars.count, 64, "the name was not bounded")
+        XCTAssertTrue(shown.hasPrefix("Verified \u{2713} 123456"), shown)
+
+        _ = acceptor.onLocalDecision(accepted: true)
+        _ = acceptor.onPairConfirm(accepted: true)
+        XCTAssertEqual(store.byPeerId(remotePeerId)?.displayName, shown, "the record keeps exactly what the prompt showed")
+        XCTAssertEqual(store.byPeerId(remotePeerId)?.identitySpkiSha256, peerSpki, "the name never decides the pin")
+    }
+
     func testNoPinIsWrittenUntilBothSidesHaveConfirmed() {
         let store = InMemoryTrustedPeerStore()
         let acceptor = exchange(isInitiator: false, store: store)

@@ -75,7 +75,7 @@ final class ReconnectPolicyTests: XCTestCase {
         controller.start(onAttempt: { await first.attempt(); return false }, onExhausted: { _ in await first.exhaust() })
         try await poll { await gate.parkedCount >= 1 }
 
-        controller.connectionPromoted() // e.g. the peer dialled in
+        controller.connectionPromoted(refillBudget: true) // e.g. the peer dialled in
         await gate.openForever()
         try await Task.sleep(nanoseconds: Self.settleNs)
         let firstAttempts = await first.attempts
@@ -106,7 +106,7 @@ final class ReconnectPolicyTests: XCTestCase {
             onExhausted: { _ in await tally.exhaust() }
         )
         try await poll { await gate.parkedCount >= 1 }
-        controller.connectionPromoted()
+        controller.connectionPromoted(refillBudget: true)
         await gate.openForever()
         try await poll { await tally.completions >= 1 }
         try await Task.sleep(nanoseconds: Self.settleNs)
@@ -125,7 +125,7 @@ final class ReconnectPolicyTests: XCTestCase {
         controller.start(
             onAttempt: {
                 await tally.attempt()
-                controller.connectionPromoted() // promote() runs on this very task
+                controller.connectionPromoted(refillBudget: true) // promote() runs on this very task
                 await tally.complete(cancelled: Task.isCancelled)
                 return true
             },
@@ -150,13 +150,56 @@ final class ReconnectPolicyTests: XCTestCase {
         XCTAssertTrue(controller.commitExhaustion(decided), "the deciding run still owns the budget")
         XCTAssertFalse(controller.commitExhaustion(decided), "and commits exactly once")
 
-        controller.connectionPromoted() // refreshes the budget for the next run
+        controller.connectionPromoted(refillBudget: true) // refreshes the budget for the next run
         let second = RunBox()
         controller.start(onAttempt: { false }, onExhausted: { run in second.set(run) })
         try await poll { second.get() != nil }
         let stale = try XCTUnwrap(second.get())
-        controller.connectionPromoted() // a promotion lands between the decision and its commit
+        controller.connectionPromoted(refillBudget: true) // a promotion lands between the decision and its commit
         XCTAssertFalse(controller.commitExhaustion(stale), "a promotion that ended the run first wins")
+    }
+
+    /// SEC-002 / CLAUDE.md rule 30, as integrated with problem 125: `ControlSessionManager` ends the run at
+    /// promotion but refills the budget only when the session passes the trust gate (`reset()`).
+    func testAPromotionThatDoesNotRefillEndsTheRunAndLeavesTheSpentBudgetForResetToRefill() async throws {
+        let controller = ReconnectController(randomFraction: { 0.1 }, delayMs: { _ in })
+        let first = RunBox()
+        controller.start(onAttempt: { false }, onExhausted: { run in first.set(run) })
+        try await poll { first.get() != nil }
+        XCTAssertTrue(controller.commitExhaustion(try XCTUnwrap(first.get())))
+
+        // Promoted, not authenticated: the spent budget is not refilled.
+        controller.connectionPromoted(refillBudget: false)
+        let unrefilledTally = Tally()
+        let unrefilled = RunBox()
+        controller.start(onAttempt: { await unrefilledTally.attempt(); return false }, onExhausted: { run in unrefilled.set(run) })
+        try await poll { unrefilled.get() != nil }
+        XCTAssertTrue(controller.commitExhaustion(try XCTUnwrap(unrefilled.get())))
+        let unrefilledAttempts = await unrefilledTally.attempts
+        XCTAssertEqual(unrefilledAttempts, 0, "a promotion is not an authentication: no budget came back")
+
+        // Authenticated: reset refills it.
+        controller.reset()
+        let refilledTally = Tally()
+        let refilled = RunBox()
+        controller.start(onAttempt: { await refilledTally.attempt(); return false }, onExhausted: { run in refilled.set(run) })
+        try await poll { refilled.get() != nil }
+        let refilledAttempts = await refilledTally.attempts
+        XCTAssertGreaterThanOrEqual(refilledAttempts, 16, "reset refills the budget")
+
+        // And a non-refilling promotion still ends a parked run, which then makes no attempt.
+        let gate = DelayGate()
+        let parking = ReconnectController(randomFraction: { 0.1 }, delayMs: { _ in await gate.wait() })
+        let parked = Tally()
+        parking.start(onAttempt: { await parked.attempt(); return false }, onExhausted: { _ in await parked.exhaust() })
+        try await poll { await gate.parkedCount >= 1 }
+        parking.connectionPromoted(refillBudget: false)
+        await gate.openForever()
+        try await Task.sleep(nanoseconds: Self.settleNs)
+        let parkedAttempts = await parked.attempts
+        let parkedExhausted = await parked.exhausted
+        XCTAssertEqual(parkedAttempts, 0, "the ended run made no attempt")
+        XCTAssertFalse(parkedExhausted, "and reported no exhaustion")
     }
 
     private static let settleNs: UInt64 = 200_000_000

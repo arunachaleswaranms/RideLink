@@ -4261,6 +4261,21 @@
       }
     },
     {
+      "name": "end-fullwidth-digest-rejected",
+      "type": "MANIFEST_END",
+      "payload": {
+        "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+        "manifest_revision": 7,
+        "page_count": 19,
+        "total_entries": 4820,
+        "total_removed": 0,
+        "digest": "sha256:５ｃ５ｃ５ｃ５ｃ５ｃ５ｃ５ｃ５ｃ５ｃ５ｃ５ｃ５ｃ５ｃ５ｃ５ｃ５ｃ５ｃ５ｃ５ｃ５ｃ５ｃ５ｃ５ｃ５ｃ５ｃ５ｃ５ｃ５ｃ５ｃ５ｃ５ｃ５ｃ"
+      },
+      "expect": {
+        "rejected": "MALFORMED_DIGEST"
+      }
+    },
+    {
       "name": "end-negative-page-count-rejected",
       "type": "MANIFEST_END",
       "payload": {

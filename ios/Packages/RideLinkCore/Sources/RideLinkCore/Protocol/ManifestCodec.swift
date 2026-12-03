@@ -373,7 +373,7 @@ public enum ManifestCodec {
     private static func matchesDigestFormat(_ s: String) -> Bool {
         guard s.hasPrefix("sha256:") else { return false }
         let hex = s.dropFirst("sha256:".count)
-        return hex.count == 64 && hex.allSatisfy { $0.isHexDigit && !$0.isUppercase }
+        return hex.count == 64 && hex.allSatisfy { $0.isLowercaseASCIIHexDigit }
     }
 }
 

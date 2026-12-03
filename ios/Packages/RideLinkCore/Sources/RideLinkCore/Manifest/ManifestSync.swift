@@ -12,11 +12,57 @@ public enum ManifestKind: String, Sendable, Equatable, CaseIterable {
     }
 }
 
-/// PROTOCOL §8.1's receiver-side error codes — the only two ways an open synchronisation fails.
+/// PROTOCOL §8.1's receiver-side error codes — the ways an open synchronisation fails.
 public enum ManifestSyncError: Sendable, Equatable {
     case sequenceError
     case digestMismatch
     case incomplete
+    /// SEC-012 (PROTOCOL §8.1 rule 11): the synchronisation announced, or tried to stage, more than
+    /// `ManifestStagingLimits` allows. **Local only** — never sent on the wire; the previous catalogue
+    /// stays in force exactly as for any other abort.
+    case resourceLimit
+}
+
+/// SEC-012 — the bounds one incoming manifest synchronisation is staged under (PROTOCOL §8.1 rule 11,
+/// ADR-013 Amendment A1). Mirrors Android's `ManifestStagingLimits`; pinned by
+/// `protocol/vectors/manifest-paging-errors/`.
+///
+/// `maxItems` bounds `total_entries + total_removed` as announced and, through rule 11's incremental
+/// count, everything that can be staged; `maxStagedBytes` bounds the staged metadata measured by
+/// `stagedCost`. Defaults: ten times the documented 5 000-track library, and 32 MiB.
+public struct ManifestStagingLimits: Sendable, Equatable {
+    public static let defaultMaxItems: Int64 = 50_000
+    public static let defaultMaxStagedBytes: Int64 = 33_554_432
+    public static let itemOverheadBytes: Int64 = 64
+    public static let `default` = ManifestStagingLimits()
+
+    public let maxItems: Int64
+    public let maxStagedBytes: Int64
+
+    public init(maxItems: Int64 = defaultMaxItems, maxStagedBytes: Int64 = defaultMaxStagedBytes) {
+        self.maxItems = maxItems
+        self.maxStagedBytes = maxStagedBytes
+    }
+
+    /// The staged cost of one entry: a fixed overhead plus the UTF-8 length of every string it carries.
+    public static func stagedCost(_ entry: ManifestEntry) -> Int64 {
+        itemOverheadBytes
+            + utf8(entry.contentHash?.value ?? "")
+            + utf8(entry.quickId.value)
+            + utf8(entry.workKey)
+            + utf8(entry.title)
+            + utf8(entry.artist)
+            + utf8(entry.album)
+            + utf8(entry.codec)
+            + utf8(entry.filename)
+    }
+
+    /// The staged cost of one `removed` hash.
+    public static func stagedCost(_ removed: ContentHash) -> Int64 {
+        itemOverheadBytes + utf8(removed.value)
+    }
+
+    private static func utf8(_ s: String) -> Int64 { Int64(s.utf8.count) }
 }
 
 /// One event applied to `ManifestSyncState`, one per PROTOCOL §8.1 wire message plus two transport
@@ -70,6 +116,7 @@ struct OpenManifestSync: Sendable, Equatable {
     var stagedRemoved: [ContentHash] = []
     var totalEntries: Int
     var totalRemoved: Int
+    var stagedBytes: Int64 = 0
 }
 
 /// PROTOCOL §8.1 "Receiver rules" — the manifest-sync state: idle -> staging -> validating ->
@@ -85,10 +132,12 @@ struct OpenManifestSync: Sendable, Equatable {
 public struct ManifestSyncState: Sendable, Equatable {
     public internal(set) var liveRevision: Int64
     var open: OpenManifestSync?
+    public let limits: ManifestStagingLimits
 
-    public init(liveRevision: Int64) {
+    public init(liveRevision: Int64, limits: ManifestStagingLimits = .default) {
         self.liveRevision = liveRevision
         self.open = nil
+        self.limits = limits
     }
 
     public var isSyncOpen: Bool { open != nil }
@@ -159,6 +208,10 @@ public enum ManifestSync {
         var next = state
         // Rule 8: a new Begin implicitly aborts any open sync — not itself an error for the new one.
         next.open = nil
+        // SEC-012, rule 11: refused before anything is staged — the announcement alone is too large.
+        if Int64(totalEntries) + Int64(totalRemoved) > state.limits.maxItems {
+            return (next, .aborted(reason: .resourceLimit))
+        }
         if kind == .delta, baseRevision != state.liveRevision {
             return (next, .aborted(reason: .sequenceError))
         }
@@ -190,8 +243,24 @@ public enum ManifestSync {
         if sync.kind == .full, !removed.isEmpty {
             return abortAndReturn(.sequenceError, state: state)
         }
+        // SEC-012, rule 11: the announced totals are enforced **as pages arrive**. Every legitimate
+        // page carries at least one item, so N items take at most N pages; and nothing beyond the
+        // announced counts is ever staged.
+        if Int64(sync.expectedPage) >= Int64(sync.totalEntries) + Int64(sync.totalRemoved) {
+            return abortAndReturn(.sequenceError, state: state)
+        }
+        if sync.stagedEntries.count + entries.count > sync.totalEntries ||
+            sync.stagedRemoved.count + removed.count > sync.totalRemoved {
+            return abortAndReturn(.sequenceError, state: state)
+        }
+        let pageCost = entries.reduce(Int64(0)) { $0 + ManifestStagingLimits.stagedCost($1) }
+            + removed.reduce(Int64(0)) { $0 + ManifestStagingLimits.stagedCost($1) }
+        if sync.stagedBytes + pageCost > state.limits.maxStagedBytes {
+            return abortAndReturn(.resourceLimit, state: state)
+        }
         sync.stagedEntries.append(contentsOf: entries)
         sync.stagedRemoved.append(contentsOf: removed)
+        sync.stagedBytes += pageCost
         sync.expectedPage += 1
         var next = state
         next.open = sync

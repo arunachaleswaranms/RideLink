@@ -2,17 +2,17 @@ package com.ridelink.network.security
 
 import com.ridelink.core.model.SpkiHash
 import com.ridelink.core.protocol.Sas
+import com.ridelink.core.security.ConnectionAdmission
 import com.ridelink.core.security.IdentityCertificate
-import com.ridelink.network.control.CandidateRejectedException
 import com.ridelink.network.control.ChannelSecurity
 import com.ridelink.network.control.ControlChannel
 import com.ridelink.network.control.ControlListener
 import com.ridelink.network.control.ControlSocket
+import com.ridelink.network.control.withSocketDeadline
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.net.InetSocketAddress
-import java.net.ServerSocket
 import java.net.Socket
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
@@ -162,6 +162,10 @@ class TlsControlChannel(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val provider: TlsProvider = AndroidTlsProvider,
     private val secureRandom: SecureRandom = SecureRandom(),
+    /** The whole TLS handshake, accepted or dialled — not each read of it (ADR-030 §1, SEC-004). */
+    private val handshakeDeadlineMs: Long = ConnectionAdmission.TLS_HANDSHAKE_DEADLINE_MS,
+    /** How long an accepted, handshaken connection may wait for an `accept()` caller (ADR-030 §1). */
+    private val handoffDeadlineMs: Long = ConnectionAdmission.HANDOFF_DEADLINE_MS,
 ) : ControlChannel {
     override val transportLabel: String = "TLS 1.3 / MUTUAL / SPKI-PINNED"
     override val isSecure: Boolean = true
@@ -177,27 +181,17 @@ class TlsControlChannel(
             server.enabledProtocols = arrayOf(TLS_1_3)
             server.needClientAuth = true // both peers prove key possession, or neither pin means anything
             server.bind(InetSocketAddress(0)) // dynamic port; advertised via mDNS by the caller
-            ControlListener(server) { socket -> accept(socket) }
-        }
-
-    /**
-     * A failure of `server.accept()` itself means the listener is gone and propagates unchanged. A
-     * failure *after* it belongs to this one candidate — any host on the Wi-Fi can open a TCP
-     * connection and send nothing, garbage or a certificate-less ClientHello — so the candidate is
-     * reported as [CandidateRejectedException], which the accept loop survives (STATUS §4 problem
-     * 110; before it, the loop ended). The close is belt-and-braces: Conscrypt already closes the
-     * socket after a fatal handshake alert (measured on the JVM by removing this line).
-     */
-    @Suppress("TooGenericExceptionCaught") // finishHandshake's check()/error() throw IllegalStateException, not IOException
-    private suspend fun accept(server: ServerSocket): ControlSocket =
-        withContext(ioDispatcher) {
-            val socket = server.accept() as SSLSocket
-            try {
-                finishHandshake(socket, isInitiator = false)
-            } catch (failure: Exception) {
-                runCatching { socket.close() }
-                throw CandidateRejectedException(failure)
-            }
+            // ADR-030 §1: `SSLServerSocket.accept()` only accepts TCP; the handshake is started below,
+            // on the listener's own bounded, deadline-guarded worker — never inside the accept loop,
+            // where one silent or trickling host used to hold every later peer (SEC-004). Any host on
+            // the Wi-Fi can send nothing, garbage or a certificate-less ClientHello, and each is that
+            // one connection's failure, never the listener's (STATUS §4 problem 110).
+            ControlListener(
+                serverSocket = server,
+                ioDispatcher = ioDispatcher,
+                handshakeDeadlineMs = handshakeDeadlineMs,
+                handoffDeadlineMs = handoffDeadlineMs,
+            ) { raw -> finishHandshake(raw as SSLSocket, isInitiator = false) }
         }
 
     override suspend fun connect(
@@ -217,7 +211,9 @@ class TlsControlChannel(
                     throw failure
                 }
             socket.useClientMode = true
-            finishHandshake(socket, isInitiator = true)
+            // The same whole-handshake deadline the listener applies (ADR-030 §1): a peer that answers
+            // each read just inside the per-read timeout must not be able to hold a dial forever.
+            withSocketDeadline(socket, handshakeDeadlineMs) { finishHandshake(socket, isInitiator = true) }
         }
 
     private fun finishHandshake(

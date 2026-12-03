@@ -24,6 +24,11 @@ enum class PromoteResult { PROMOTED, SIZE_MISMATCH, HASH_MISMATCH, IO_ERROR }
 class CacheStorage(
     private val root: File,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    /**
+     * SEC-012: free bytes on the filesystem that holds [root], for `TransferAdmission`. A test passes
+     * a fixed answer; production asks the filesystem. Null means "could not be read" and fails closed.
+     */
+    private val freeSpaceBytes: (File) -> Long? = { it.usableSpace },
 ) {
     private val incomingDir = File(root, "incoming")
     private val mediaDir = File(root, "media")
@@ -36,6 +41,18 @@ class CacheStorage(
 
     /** True once a promoted, verified file exists at rest — never true for a `.part` in progress. */
     fun hasMediaFile(contentHash: ContentHash): Boolean = mediaFile(contentHash).isFile
+
+    /**
+     * SEC-012: how many bytes a transfer could still write under [root] (ADR-023 Amendment A8). Null —
+     * which `TransferAdmission` treats as "do not write" — when the filesystem cannot answer.
+     */
+    suspend fun availableBytes(): Long? =
+        withContext(ioDispatcher) {
+            runCatching {
+                root.mkdirs()
+                freeSpaceBytes(root)
+            }.getOrNull()
+        }
 
     /** Opens (creating parent directories, truncating any stale partial) the `.part` file for streaming writes. */
     suspend fun openPartForWrite(contentHash: ContentHash): FileOutputStream =

@@ -2,6 +2,7 @@ package com.ridelink.network.control
 
 import com.ridelink.core.model.PeerId
 import com.ridelink.core.model.SpkiHash
+import com.ridelink.core.security.DisplayNamePolicy
 import com.ridelink.core.security.PinReplacementRefusedException
 import com.ridelink.core.security.TrustedPeer
 import com.ridelink.core.security.TrustedPeerStore
@@ -93,7 +94,10 @@ class PairingExchange(
         // The certificate is authoritative (PROTOCOL §4.1); this field is advisory and is
         // cross-checked for the same reason HELLO's is.
         if (advertisedSpki != peerIdentitySpkiSha256) return Step.Failed(ERROR_CODE_IDENTITY_MISMATCH)
-        peerDisplayName = displayName
+        // SEC-009: the one place a peer-chosen name enters this phone. Sanitised here, so the prompt,
+        // the stored record and any log line all see the same bounded, single-line text. It decides
+        // nothing: the certificate is the identity and the six digits are the pairing.
+        peerDisplayName = DisplayNamePolicy.sanitize(displayName)
         return Step.Wait
     }
 

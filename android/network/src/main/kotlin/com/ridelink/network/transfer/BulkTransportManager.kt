@@ -2,10 +2,13 @@ package com.ridelink.network.transfer
 
 import com.ridelink.core.model.SpkiHash
 import com.ridelink.core.model.TransferId
+import com.ridelink.core.security.ConnectionAdmission
 import com.ridelink.core.transfer.BulkFraming
+import com.ridelink.core.transfer.TransferByteBudget
 import com.ridelink.network.control.ControlChannel
 import com.ridelink.network.control.ControlListener
 import com.ridelink.network.control.ControlSocket
+import com.ridelink.network.control.withSocketDeadline
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -18,12 +21,41 @@ fun interface ChunkSource {
     suspend fun nextChunk(): ByteArray?
 }
 
-/** Consumes chunk bytes as they arrive, in order. Hashing/disk-writing is the caller's concern. */
+/**
+ * Consumes chunk bytes as they arrive, in order. Hashing/disk-writing is the caller's concern.
+ *
+ * A sink may refuse a chunk by throwing [ChunkRefusedException] — [BulkTransportManager.fetch] then
+ * ends the transfer as [BulkFetchOutcome.PROTOCOL_ERROR] — and a failed write surfaces as an
+ * [IOException], which ends it as [BulkFetchOutcome.IO_ERROR]. Either way no further chunk is read.
+ */
 fun interface ChunkSink {
     suspend fun onChunk(
         index: Long,
         bytes: ByteArray,
     )
+}
+
+/** A sink's refusal of a chunk the provider was not entitled to send (SEC-012). Not an I/O failure. */
+class ChunkRefusedException(
+    message: String,
+) : Exception(message)
+
+/**
+ * SEC-012 (ADR-023 Amendment A8): admits a chunk to [delegate] only while the running total stays
+ * within the offer's `size_bytes`, so a provider can never make this phone write more than it agreed to
+ * receive. The refused chunk never reaches [delegate] — and so never reaches disk.
+ */
+class ByteBudgetChunkSink(
+    private val budget: TransferByteBudget,
+    private val delegate: ChunkSink,
+) : ChunkSink {
+    override suspend fun onChunk(
+        index: Long,
+        bytes: ByteArray,
+    ) {
+        if (!budget.admit(bytes.size)) throw ChunkRefusedException("chunk $index exceeds the declared size")
+        delegate.onChunk(index, bytes)
+    }
 }
 
 enum class BulkServeOutcome { OK, NOT_AUTHORIZED, CONNECTION_LOST, IO_ERROR }
@@ -54,6 +86,10 @@ class BulkTransportManager(
     private val channel: ControlChannel,
     monotonicNowUs: () -> Long,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    /** ADR-023 §2's 30 s `bulk_token` TTL: how long [serve] keeps accepting for one transfer. */
+    private val acceptDeadlineMs: Long = ACCEPT_TIMEOUT_MS.toLong(),
+    /** How long a connection that passed SPKI may take to present its token (ADR-030 §5). */
+    private val tokenReadDeadlineMs: Long = ConnectionAdmission.BULK_TOKEN_READ_DEADLINE_MS,
 ) : AutoCloseable {
     val tokenTable = BulkTokenTable(monotonicNowUs)
 
@@ -248,9 +284,21 @@ class BulkTransportManager(
     }
 
     /**
-     * Provider side: accept exactly one bulk connection, verify its SPKI and single-use token, then
-     * stream [source]'s chunks to it. SPKI is checked **before** the token is even read (ADR-023 §4
-     * — two independent checks, neither standing in for the other).
+     * Provider side: accept bulk connections until **the authorised one** arrives, verify its SPKI
+     * and single-use token, then stream [source]'s chunks to it. SPKI is checked **before** the token
+     * is even read (ADR-023 §4 — two independent checks, neither standing in for the other).
+     *
+     * **A connection that fails authorisation ends that connection, not the transfer** (SEC-005,
+     * ADR-030 §5, ADR-023 Amendment A7). This used to accept exactly one connection, so whatever
+     * reached the port first decided the transfer: bytes that are not TLS, a certificate that is not
+     * the peer's, or a stale connection from the peer with the wrong token each ended a legitimate
+     * transfer. Now each such connection is closed and counted, and the wait resumes — for as long as
+     * [acceptDeadlineMs] (ADR-023 §2's 30 s token TTL) allows **and** the token could still authorise
+     * something ([BulkTokenTable.isAuthorizable]); a superseded generation, an expiry or a consumed
+     * token ends it at once. Nothing is weakened: SPKI, the token, its single use and every chunk
+     * check are exactly as strict as before, and the listener's own ADR-030 §1 bounds stop the wait
+     * from being a new place to pile up handshakes. A connection that passes SPKI must present its
+     * token within [tokenReadDeadlineMs], or it too is refused.
      *
      * [expectedChunkCount] is the `chunk_count` the caller already promised in its `TRANSFER_OFFER`
      * (closure-audit Amendment A4 Finding T) — this method will never write more frames than that,
@@ -260,7 +308,7 @@ class BulkTransportManager(
      * catch site here already reduces to one of the small [BulkServeOutcome] values, exactly like
      * `readFrame`'s `ConnectionClosed` result elsewhere in this module.
      */
-    @Suppress("SwallowedException")
+    @Suppress("SwallowedException", "ReturnCount", "CyclomaticComplexMethod", "LongMethod")
     suspend fun serve(
         transferId: TransferId,
         expectedPeerSpki: SpkiHash,
@@ -279,71 +327,125 @@ class BulkTransportManager(
                     operation = Operation.WaitingForAccept(transferId)
                     bound
                 }
-            val socket =
-                try {
-                    // Amendment A4 Finding W: bounded by the bulk token's own 30 s TTL (ADR-023
-                    // §2). This bound stays, as defence in depth for the cases no cancellation ever
-                    // arrives for — the peer crashed, the negotiation was simply abandoned, or the
-                    // TRANSFER_CANCEL never reached us. An explicit cancel no longer waits it out:
-                    // Amendment A5 ends this accept promptly by closing the listener it is parked
-                    // on. Without the bound, an abandoned negotiation would hold the single
-                    // activeTransferMutex slot — and the coordinator's BulkOperationGate above it —
-                    // against every transfer in both directions until the next session boundary.
-                    l.acceptWithin(ACCEPT_TIMEOUT_MS)
-                } catch (io: IOException) {
-                    clearOperation(transferId)
-                    return BulkServeOutcome.IO_ERROR
-                }
-            // Amendment A5: a cancel can land in the instant between accept() returning a socket
-            // and this claim. Promote only if this call still owns the pending accept — otherwise
-            // the operation was cancelled (or the session closed) and this socket must not be
-            // served. Belt-and-braces with the token removal cancelActive already did, which would
-            // fail the authorisation below anyway; this makes it structural rather than incidental.
-            val promoted =
-                synchronized(lifecycleLock) {
-                    val current = operation
-                    if (current is Operation.WaitingForAccept && current.transferId == transferId) {
-                        operation = Operation.Connected(transferId, socket)
-                        true
-                    } else {
-                        false
+            val deadlineNs = System.nanoTime() + acceptDeadlineMs * NANOS_PER_MS
+            var refused = 0
+            while (true) {
+                val remainingMs = (deadlineNs - System.nanoTime()) / NANOS_PER_MS
+                val socket =
+                    try {
+                        if (remainingMs <= 0) throw java.net.SocketTimeoutException("bulk accept deadline")
+                        // Amendment A4 Finding W: bounded by the bulk token's own 30 s TTL (ADR-023
+                        // §2), as defence in depth for the cases no cancellation ever arrives for — the
+                        // peer crashed, the negotiation was abandoned, or the TRANSFER_CANCEL never
+                        // reached us. An explicit cancel does not wait it out: Amendment A5 ends this
+                        // accept promptly by closing the listener it is parked on.
+                        l.acceptWithin(remainingMs.toInt().coerceAtLeast(1))
+                    } catch (timeout: java.net.SocketTimeoutException) {
+                        clearOperation(transferId)
+                        // Timing out after refusing someone is reported as the refusal it was.
+                        return if (refused > 0) BulkServeOutcome.NOT_AUTHORIZED else BulkServeOutcome.IO_ERROR
+                    } catch (io: IOException) {
+                        clearOperation(transferId) // the listener itself closed: cancel or session end
+                        return BulkServeOutcome.IO_ERROR
                     }
-                }
-            if (!promoted) {
-                socket.close()
-                return BulkServeOutcome.NOT_AUTHORIZED
-            }
-            try {
-                val peerSpki = socket.security?.peerIdentitySpkiSha256
-                if (peerSpki == null || peerSpki != expectedPeerSpki) return BulkServeOutcome.NOT_AUTHORIZED
-                val tokenBytes = ByteArray(TOKEN_BYTES)
-                if (!readExactly(socket, tokenBytes)) return BulkServeOutcome.CONNECTION_LOST
-                val presented = tokenBytes.hex()
-                if (!tokenTable.validateAndConsume(transferId, presented, currentGeneration())) {
+                // Amendment A5: a cancel can land in the instant between accept() returning a socket
+                // and this claim. Promote only if this call still owns the pending accept — otherwise
+                // the operation was cancelled (or the session closed) and this socket must not be
+                // served. Belt-and-braces with the token removal cancelActive already did.
+                val promoted =
+                    synchronized(lifecycleLock) {
+                        val current = operation
+                        if (current is Operation.WaitingForAccept && current.transferId == transferId) {
+                            operation = Operation.Connected(transferId, socket)
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                if (!promoted) {
+                    socket.close()
                     return BulkServeOutcome.NOT_AUTHORIZED
                 }
-                var index = 0L
-                while (true) {
-                    val chunk = source.nextChunk() ?: break
-                    // Closure-audit Amendment A4 Finding T: the provider already declared
-                    // `chunk_count` in its TRANSFER_OFFER (PROTOCOL §8.2) — emitting more frames
-                    // than that is the provider violating its own offer, and the requester's
-                    // Finding K index check would (correctly) reject the whole transfer. Refuse
-                    // here instead, so a [source] that outruns its declared count — a short-reading
-                    // stream, or a local file that grew between the size check and the open — fails
-                    // as this side's own IO_ERROR rather than as the peer's PROTOCOL_ERROR.
-                    if (index >= expectedChunkCount) return BulkServeOutcome.IO_ERROR
-                    socket.writeRawBytes(BulkFraming.encodeFrame(index, chunk))
-                    index += 1
+                if (!authorise(socket, transferId, expectedPeerSpki, currentGeneration)) {
+                    socket.close()
+                    refused += 1
+                    refusedConnectionCount.incrementAndGet()
+                    // Back to waiting — unless a cancel or close ended this operation meanwhile, or
+                    // nothing could be authorised any more.
+                    val resumed =
+                        synchronized(lifecycleLock) {
+                            val current = operation
+                            if (current is Operation.Connected && current.transferId == transferId && current.socket === socket) {
+                                operation = Operation.WaitingForAccept(transferId)
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    if (!resumed) return BulkServeOutcome.NOT_AUTHORIZED
+                    if (!tokenTable.isAuthorizable(transferId, currentGeneration())) {
+                        clearOperation(transferId)
+                        return BulkServeOutcome.NOT_AUTHORIZED
+                    }
+                    continue
                 }
-                BulkServeOutcome.OK
-            } catch (io: IOException) {
-                BulkServeOutcome.IO_ERROR
-            } finally {
-                socket.close()
-                clearOperation(transferId)
+                return try {
+                    var index = 0L
+                    while (true) {
+                        val chunk = source.nextChunk() ?: break
+                        // Closure-audit Amendment A4 Finding T: the provider already declared
+                        // `chunk_count` in its TRANSFER_OFFER (PROTOCOL §8.2) — emitting more frames
+                        // than that is the provider violating its own offer, and the requester's
+                        // Finding K index check would (correctly) reject the whole transfer. Refuse
+                        // here instead, so a [source] that outruns its declared count fails as this
+                        // side's own IO_ERROR rather than as the peer's PROTOCOL_ERROR.
+                        if (index >= expectedChunkCount) return BulkServeOutcome.IO_ERROR
+                        socket.writeRawBytes(BulkFraming.encodeFrame(index, chunk))
+                        index += 1
+                    }
+                    BulkServeOutcome.OK
+                } catch (io: IOException) {
+                    BulkServeOutcome.IO_ERROR
+                } finally {
+                    socket.close()
+                    clearOperation(transferId)
+                }
             }
+            @Suppress("UNREACHABLE_CODE")
+            BulkServeOutcome.IO_ERROR
         }
+
+    /**
+     * ADR-023 §4's two independent checks on one accepted connection: the certificate's SPKI, then —
+     * within [tokenReadDeadlineMs] — the single-use token. A connection that fails either is the
+     * caller's to close; the token is consumed only by the one that passes both.
+     */
+    @Suppress("SwallowedException", "ReturnCount") // one early refusal per ADR-023 §4 check, in order
+    private suspend fun authorise(
+        socket: ControlSocket,
+        transferId: TransferId,
+        expectedPeerSpki: SpkiHash,
+        currentGeneration: () -> Long,
+    ): Boolean {
+        val peerSpki = socket.security?.peerIdentitySpkiSha256
+        if (peerSpki == null || peerSpki != expectedPeerSpki) return false
+        val tokenBytes = ByteArray(TOKEN_BYTES)
+        val read =
+            try {
+                withSocketDeadline(socket, tokenReadDeadlineMs) { readExactly(socket, tokenBytes) }
+            } catch (io: IOException) {
+                false
+            }
+        if (!read) return false
+        return tokenTable.validateAndConsume(transferId, tokenBytes.hex(), currentGeneration())
+    }
+
+    private val refusedConnectionCount =
+        java.util.concurrent.atomic
+            .AtomicInteger()
+
+    /** Bulk connections refused by SPKI, token or token deadline — the ones that no longer end a transfer. */
+    val refusedConnections: Int get() = refusedConnectionCount.get()
 
     /**
      * Requester side: dial the provider's bulk port, present the token, stream chunks into [sink].
@@ -414,6 +516,11 @@ class BulkTransportManager(
                 BulkFetchOutcome.OK
             } catch (io: IOException) {
                 BulkFetchOutcome.IO_ERROR
+            } catch (
+                @Suppress("SwallowedException") refused: ChunkRefusedException,
+            ) {
+                // SEC-012: the sink refused a chunk the offer did not entitle the provider to send.
+                BulkFetchOutcome.PROTOCOL_ERROR
             } finally {
                 socket.close()
                 clearOperation(transferId)
@@ -447,6 +554,7 @@ class BulkTransportManager(
 
         /** ADR-023 §2's `bulk_token` TTL — see [BulkTokenTable.TTL_US], the same bound in µs. */
         const val ACCEPT_TIMEOUT_MS = 30_000
+        const val NANOS_PER_MS = 1_000_000L
     }
 }
 

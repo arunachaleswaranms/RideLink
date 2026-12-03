@@ -157,6 +157,283 @@
         "encoded_byte_length": 262145,
         "note": "one byte over MAX_CONTROL_FRAME_BYTES must be rejected without attempting to parse the body"
       }
+    },
+    {
+      "name": "deepest-real-protocol-shape-accepted",
+      "input": {
+        "body_json": "{\"v\":1,\"type\":\"STATE_SNAPSHOT\",\"session_id\":\"01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"sender_id\":\"b7c1e0d9a4f28356\",\"msg_id\":\"01ARZ3NDEKTSV4RRFFQ69G5FAW\",\"seq\":1,\"sent_at_mono_us\":1,\"payload\":{\"leader_peer_id\":\"a3f1000000000001\",\"command_seq\":94,\"queue_revision\":13,\"playback\":{\"track_hash\":\"sha256:1f3a1f3a1f3a1f3a1f3a1f3a1f3a1f3a1f3a1f3a1f3a1f3a1f3a1f3a1f3a1f3a\",\"queue_item_id\":\"01J9Z4M0Q7XK2V8R3T6Y1N5B2C\",\"position_ms\":128400,\"playing\":true,\"at_session_us\":90990000000},\"queue\":{\"queue_revision\":13,\"items\":[{\"queue_item_id\":\"01J9Z4M0Q7XK2V8R3T6Y1N5B2C\",\"track_hash\":\"sha256:1f3a1f3a1f3a1f3a1f3a1f3a1f3a1f3a1f3a1f3a1f3a1f3a1f3a1f3a1f3a1f3a\",\"added_by\":\"b7c1e0d9a4f28356\",\"order\":1024}],\"current_index\":0},\"manifest_revision\":7,\"transfers_in_flight\":[{\"transfer_id\":\"01J9Z4M3RT8V2W5X7Y9Z1A3B5C\",\"content_hash\":\"sha256:77bd77bd77bd77bd77bd77bd77bd77bd77bd77bd77bd77bd77bd77bd77bd77bd\",\"bytes_done\":4194304}]}}"
+      },
+      "expected": {
+        "decodes": true,
+        "version_ok": true,
+        "decoded": {
+          "type": "STATE_SNAPSHOT"
+        },
+        "frame_depth": 5,
+        "note": "STATE_SNAPSHOT's payload.queue.items[] of objects is the deepest legitimate v1 frame: envelope 1, payload 2, queue 3, items 4, item 5. Counted from the payload object it is 4"
+      }
+    },
+    {
+      "name": "nesting-at-limit-arrays-accepted",
+      "input": {
+        "nested": {
+          "prefix": "{\"v\":1,\"type\":\"PING\",\"session_id\":\"01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"sender_id\":\"b7c1e0d9a4f28356\",\"msg_id\":\"01ARZ3NDEKTSV4RRFFQ69G5FAW\",\"seq\":1,\"sent_at_mono_us\":1,\"payload\":{\"n\":",
+          "open": "[",
+          "inner": "",
+          "close": "]",
+          "count": 14,
+          "suffix": "}}"
+        }
+      },
+      "expected": {
+        "decodes": true,
+        "version_ok": true,
+        "decoded": {
+          "type": "PING"
+        },
+        "frame_depth": 16,
+        "note": "MAX_JSON_NESTING_DEPTH (16) itself is accepted; the limit is inclusive"
+      }
+    },
+    {
+      "name": "nesting-one-past-limit-arrays-rejected",
+      "input": {
+        "nested": {
+          "prefix": "{\"v\":1,\"type\":\"PING\",\"session_id\":\"01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"sender_id\":\"b7c1e0d9a4f28356\",\"msg_id\":\"01ARZ3NDEKTSV4RRFFQ69G5FAW\",\"seq\":1,\"sent_at_mono_us\":1,\"payload\":{\"n\":",
+          "open": "[",
+          "inner": "",
+          "close": "]",
+          "count": 15,
+          "suffix": "}}"
+        }
+      },
+      "expected": {
+        "decodes": false,
+        "error_code": "malformed_frame",
+        "frame_depth": 17,
+        "note": "17 open containers is one past MAX_JSON_NESTING_DEPTH and must be refused before the body is handed to a recursive parser"
+      }
+    },
+    {
+      "name": "nesting-at-limit-objects-accepted",
+      "input": {
+        "nested": {
+          "prefix": "{\"v\":1,\"type\":\"PING\",\"session_id\":\"01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"sender_id\":\"b7c1e0d9a4f28356\",\"msg_id\":\"01ARZ3NDEKTSV4RRFFQ69G5FAW\",\"seq\":1,\"sent_at_mono_us\":1,\"payload\":{\"n\":",
+          "open": "{\"a\":",
+          "inner": "0",
+          "close": "}",
+          "count": 14,
+          "suffix": "}}"
+        }
+      },
+      "expected": {
+        "decodes": true,
+        "version_ok": true,
+        "decoded": {
+          "type": "PING"
+        },
+        "frame_depth": 16,
+        "note": "objects count exactly as arrays do"
+      }
+    },
+    {
+      "name": "nesting-one-past-limit-objects-rejected",
+      "input": {
+        "nested": {
+          "prefix": "{\"v\":1,\"type\":\"PING\",\"session_id\":\"01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"sender_id\":\"b7c1e0d9a4f28356\",\"msg_id\":\"01ARZ3NDEKTSV4RRFFQ69G5FAW\",\"seq\":1,\"sent_at_mono_us\":1,\"payload\":{\"n\":",
+          "open": "{\"a\":",
+          "inner": "0",
+          "close": "}",
+          "count": 15,
+          "suffix": "}}"
+        }
+      },
+      "expected": {
+        "decodes": false,
+        "error_code": "malformed_frame",
+        "frame_depth": 17,
+        "note": "objects count exactly as arrays do"
+      }
+    },
+    {
+      "name": "nesting-past-limit-in-unknown-envelope-field-rejected",
+      "input": {
+        "nested": {
+          "prefix": "{\"v\":1,\"type\":\"PING\",\"session_id\":\"01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"sender_id\":\"b7c1e0d9a4f28356\",\"msg_id\":\"01ARZ3NDEKTSV4RRFFQ69G5FAW\",\"seq\":1,\"sent_at_mono_us\":1,\"x_future\":",
+          "open": "[",
+          "inner": "",
+          "close": "]",
+          "count": 16,
+          "suffix": ",\"payload\":{}}"
+        }
+      },
+      "expected": {
+        "decodes": false,
+        "error_code": "malformed_frame",
+        "frame_depth": 17,
+        "note": "the limit applies to the whole frame, not only payload: an unknown field the decoder would otherwise skip is still nesting the parser must walk"
+      }
+    },
+    {
+      "name": "nesting-at-limit-in-unknown-envelope-field-accepted",
+      "input": {
+        "nested": {
+          "prefix": "{\"v\":1,\"type\":\"PING\",\"session_id\":\"01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"sender_id\":\"b7c1e0d9a4f28356\",\"msg_id\":\"01ARZ3NDEKTSV4RRFFQ69G5FAW\",\"seq\":1,\"sent_at_mono_us\":1,\"x_future\":",
+          "open": "[",
+          "inner": "",
+          "close": "]",
+          "count": 15,
+          "suffix": ",\"payload\":{}}"
+        }
+      },
+      "expected": {
+        "decodes": true,
+        "version_ok": true,
+        "decoded": {
+          "type": "PING"
+        },
+        "frame_depth": 16,
+        "note": "unknown envelope fields stay tolerated (PROTOCOL §2 rule 1) while within the limit"
+      }
+    },
+    {
+      "name": "brackets-inside-strings-do-not-count",
+      "input": {
+        "nested": {
+          "prefix": "{\"v\":1,\"type\":\"PING\",\"session_id\":\"01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"sender_id\":\"b7c1e0d9a4f28356\",\"msg_id\":\"01ARZ3NDEKTSV4RRFFQ69G5FAW\",\"seq\":1,\"sent_at_mono_us\":1,\"payload\":{\"s\":\"[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{\",\"e\":\"x\\\\\",\"n\":",
+          "open": "[",
+          "inner": "",
+          "close": "]",
+          "count": 14,
+          "suffix": "}}"
+        }
+      },
+      "expected": {
+        "decodes": true,
+        "version_ok": true,
+        "decoded": {
+          "type": "PING"
+        },
+        "frame_depth": 16,
+        "note": "80 brackets and braces inside a string value, then an escaped backslash ending a string, then nesting exactly at the limit: only structural brackets count, and a string ending in \\\\ is closed"
+      }
+    },
+    {
+      "name": "escaped-backslash-before-closing-quote-does-not-hide-nesting",
+      "input": {
+        "nested": {
+          "prefix": "{\"v\":1,\"type\":\"PING\",\"session_id\":\"01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"sender_id\":\"b7c1e0d9a4f28356\",\"msg_id\":\"01ARZ3NDEKTSV4RRFFQ69G5FAW\",\"seq\":1,\"sent_at_mono_us\":1,\"payload\":{\"s\":\"[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{\",\"e\":\"x\\\\\",\"n\":",
+          "open": "[",
+          "inner": "",
+          "close": "]",
+          "count": 15,
+          "suffix": "}}"
+        }
+      },
+      "expected": {
+        "decodes": false,
+        "error_code": "malformed_frame",
+        "frame_depth": 17,
+        "note": "the same string prefix followed by one container past the limit: a scanner that treats the quote after \\\\ as escaped would stay inside the string and miss this nesting"
+      }
+    },
+    {
+      "name": "deep-array-nesting-attack-rejected-without-crash",
+      "input": {
+        "nested": {
+          "prefix": "{\"v\":1,\"type\":\"PING\",\"session_id\":\"01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"sender_id\":\"b7c1e0d9a4f28356\",\"msg_id\":\"01ARZ3NDEKTSV4RRFFQ69G5FAW\",\"seq\":1,\"sent_at_mono_us\":1,\"payload\":{\"n\":",
+          "open": "[",
+          "inner": "",
+          "close": "]",
+          "count": 100000,
+          "suffix": "}}"
+        }
+      },
+      "expected": {
+        "decodes": false,
+        "error_code": "malformed_frame",
+        "frame_depth": 100002,
+        "note": "100 000 nested arrays fits inside MAX_CONTROL_FRAME_BYTES; before SEC-001 this exhausted the stack of the read loop on an unauthenticated connection"
+      }
+    },
+    {
+      "name": "deep-object-nesting-attack-rejected-without-crash",
+      "input": {
+        "nested": {
+          "prefix": "{\"v\":1,\"type\":\"PING\",\"session_id\":\"01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"sender_id\":\"b7c1e0d9a4f28356\",\"msg_id\":\"01ARZ3NDEKTSV4RRFFQ69G5FAW\",\"seq\":1,\"sent_at_mono_us\":1,\"payload\":{\"n\":",
+          "open": "{\"a\":",
+          "inner": "0",
+          "close": "}",
+          "count": 40000,
+          "suffix": "}}"
+        }
+      },
+      "expected": {
+        "decodes": false,
+        "error_code": "malformed_frame",
+        "frame_depth": 40002,
+        "note": "40 000 nested objects, also within MAX_CONTROL_FRAME_BYTES"
+      }
+    },
+    {
+      "name": "unbalanced-deep-nesting-rejected-without-crash",
+      "input": {
+        "nested": {
+          "prefix": "{\"v\":1,\"type\":\"PING\",\"session_id\":\"01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"sender_id\":\"b7c1e0d9a4f28356\",\"msg_id\":\"01ARZ3NDEKTSV4RRFFQ69G5FAW\",\"seq\":1,\"sent_at_mono_us\":1,\"payload\":{\"n\":",
+          "open": "[",
+          "inner": "",
+          "close": "]",
+          "count": 200000,
+          "close_count": 0,
+          "suffix": "}}"
+        }
+      },
+      "expected": {
+        "decodes": false,
+        "error_code": "malformed_frame",
+        "frame_depth": 200002,
+        "note": "open brackets that never close are rejected as malformed_frame either way, and must not crash first"
+      }
+    },
+    {
+      "name": "utf-16-encoded-frame-rejected",
+      "input": {
+        "nested": {
+          "prefix": "{\"v\":1,\"type\":\"PING\",\"session_id\":\"01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"sender_id\":\"b7c1e0d9a4f28356\",\"msg_id\":\"01ARZ3NDEKTSV4RRFFQ69G5FAW\",\"seq\":1,\"sent_at_mono_us\":1,\"payload\":{\"n\":",
+          "open": "[",
+          "inner": "",
+          "close": "]",
+          "count": 1,
+          "suffix": "}}",
+          "encoding": "utf-16le"
+        }
+      },
+      "expected": {
+        "decodes": false,
+        "error_code": "malformed_frame",
+        "frame_depth": 3,
+        "note": "PROTOCOL §1: a control frame is UTF-8. Foundation's JSONDecoder also accepts UTF-16 and UTF-32, which a byte-level depth scanner cannot read; every such text contains a 0x00 byte, which UTF-8 JSON never does"
+      }
+    },
+    {
+      "name": "utf-16-encoded-frame-cannot-hide-nesting-rejected",
+      "input": {
+        "nested": {
+          "prefix": "{\"v\":1,\"type\":\"PING\",\"session_id\":\"01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"sender_id\":\"b7c1e0d9a4f28356\",\"msg_id\":\"01ARZ3NDEKTSV4RRFFQ69G5FAW\",\"seq\":1,\"sent_at_mono_us\":1,\"s\":\"尢\",\"x\":",
+          "open": "[",
+          "inner": "",
+          "close": "]",
+          "count": 500,
+          "suffix": ",\"payload\":{}}",
+          "encoding": "utf-16le"
+        }
+      },
+      "expected": {
+        "decodes": false,
+        "error_code": "malformed_frame",
+        "frame_depth": 501,
+        "note": "U+5C22 encodes as the bytes 22 5C in UTF-16LE, which a byte scanner reads as a closing quote and a backslash; before the correction iOS accepted this 501-deep unknown field (SEC-001 final review)"
+      }
     }
   ]
 }

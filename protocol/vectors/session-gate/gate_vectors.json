@@ -499,6 +499,86 @@
       "session_event": null
     },
     {
+      "name": "unsolicited-handshake-refused-in-idle",
+      "control_event": {
+        "kind": "UnsolicitedHandshakeRefused"
+      },
+      "status": "IDLE",
+      "session_event": null
+    },
+    {
+      "name": "unsolicited-handshake-refused-in-discovering",
+      "control_event": {
+        "kind": "UnsolicitedHandshakeRefused"
+      },
+      "status": "DISCOVERING",
+      "session_event": null
+    },
+    {
+      "name": "unsolicited-handshake-refused-in-pairing",
+      "control_event": {
+        "kind": "UnsolicitedHandshakeRefused"
+      },
+      "status": "PAIRING",
+      "session_event": null
+    },
+    {
+      "name": "unsolicited-handshake-refused-in-connecting",
+      "control_event": {
+        "kind": "UnsolicitedHandshakeRefused"
+      },
+      "status": "CONNECTING",
+      "session_event": null
+    },
+    {
+      "name": "unsolicited-handshake-refused-in-connected",
+      "control_event": {
+        "kind": "UnsolicitedHandshakeRefused"
+      },
+      "status": "CONNECTED",
+      "session_event": null
+    },
+    {
+      "name": "unsolicited-handshake-refused-in-ride-active",
+      "control_event": {
+        "kind": "UnsolicitedHandshakeRefused"
+      },
+      "status": "RIDE_ACTIVE",
+      "session_event": null
+    },
+    {
+      "name": "unsolicited-handshake-refused-in-reconnecting",
+      "control_event": {
+        "kind": "UnsolicitedHandshakeRefused"
+      },
+      "status": "RECONNECTING",
+      "session_event": null
+    },
+    {
+      "name": "unsolicited-handshake-refused-in-disconnected",
+      "control_event": {
+        "kind": "UnsolicitedHandshakeRefused"
+      },
+      "status": "DISCONNECTED",
+      "session_event": null
+    },
+    {
+      "name": "unsolicited-handshake-refused-in-ending",
+      "control_event": {
+        "kind": "UnsolicitedHandshakeRefused"
+      },
+      "status": "ENDING",
+      "session_event": null
+    },
+    {
+      "name": "unsolicited-handshake-refused-in-error",
+      "control_event": {
+        "kind": "UnsolicitedHandshakeRefused"
+      },
+      "status": "ERROR",
+      "session_event": null
+    },
+    {
       "name": "link-lost-network-in-idle",
       "control_event": {
         "kind": "LinkLost",

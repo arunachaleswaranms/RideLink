@@ -128,6 +128,9 @@ def build() -> list[dict]:
         "total_entries": 4820, "total_removed": 0, "digest": "sha256:" + "5c" * 32,
     }))
     rows.append(row("end-malformed-digest-rejected", "MANIFEST_END", end_payload(digest="not-a-hash"), rejected="MALFORMED_DIGEST"))
+    # SEC-011: ASCII `[0-9a-f]` only. Fullwidth `５ｃ` (U+FF15, U+FF43) satisfies Swift's
+    # `Character.isHexDigit && !isUppercase`, and Android's `[0-9a-f]` refuses it.
+    rows.append(row("end-fullwidth-digest-rejected", "MANIFEST_END", end_payload(digest="sha256:" + "５ｃ" * 32), rejected="MALFORMED_DIGEST"))
     rows.append(row("end-negative-page-count-rejected", "MANIFEST_END", end_payload(page_count=-1), rejected="INVALID_REQUEST"))
 
     # --- MANIFEST_ABORT ----------------------------------------------------------------------------

@@ -74,19 +74,36 @@ public struct TlsControlChannel: ControlChannel, @unchecked Sendable {
 
     private let identity: DeviceIdentity
     private let connectTimeoutMs: Int64
-    private let handshakeTimeoutMs: Int64 = 5000
+    /// The whole accepted TLS handshake, not each read of it (ADR-030 §1, SEC-004).
+    private let handshakeDeadlineMs: Int64
+    /// How long an accepted, handshaken connection may wait for an `accept()` caller (ADR-030 §1).
+    private let handoffDeadlineMs: Int64
     private let verifyQueue = DispatchQueue(label: "com.ridelink.platform.tls.verify")
 
-    public init(identity: DeviceIdentity, connectTimeoutMs: Int64 = 5000) {
+    public init(
+        identity: DeviceIdentity,
+        connectTimeoutMs: Int64 = 5000,
+        handshakeDeadlineMs: Int64 = ConnectionAdmission.tlsHandshakeDeadlineMs,
+        handoffDeadlineMs: Int64 = ConnectionAdmission.handoffDeadlineMs
+    ) {
         self.identity = identity
         self.connectTimeoutMs = connectTimeoutMs
+        self.handshakeDeadlineMs = handshakeDeadlineMs
+        self.handoffDeadlineMs = handoffDeadlineMs
     }
 
     public func bind() async throws -> ControlListener {
-        try await ControlListener.bind(parameters: makeParameters()) { connection in
+        // ADR-030 §1: the listener runs this per connection, concurrently, under its own admission
+        // bound and the same whole-handshake deadline — never one at a time inside `accept()`, where
+        // one silent host used to hold every later peer (SEC-004).
+        try await ControlListener.bind(
+            parameters: makeParameters(),
+            handshakeDeadlineMs: handshakeDeadlineMs,
+            handoffDeadlineMs: handoffDeadlineMs
+        ) { [handshakeDeadlineMs] connection in
             // An accepted connection has not finished its TLS handshake yet, and the peer
             // certificate and exporter do not exist until it has.
-            try await connection.awaitReady(timeoutMs: handshakeTimeoutMs)
+            try await connection.awaitReady(timeoutMs: handshakeDeadlineMs)
             try attachSecurity(to: connection)
         }
     }

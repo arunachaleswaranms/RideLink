@@ -1,6 +1,7 @@
 package com.ridelink.network.control
 
 import com.ridelink.core.model.PeerId
+import com.ridelink.core.security.ForgetOutcome
 import com.ridelink.core.security.PeerTrust
 import com.ridelink.core.security.PinDecision
 import com.ridelink.core.security.TrustedPeerStore
@@ -31,14 +32,14 @@ class TrustRevocationGate internal constructor(
      *
      * It deliberately does **not** end an already-authenticated connection: ending a live session has
      * one owner (ADR-026), so the coordinator refuses to forget outside `IDLE` instead of this growing
-     * a second teardown path.
+     * a second teardown path. (SEC-007's network-level revocation, `PeerRevocation`, is a separate
+     * manager API that the coordinator does not call: ADR-012 Amendment A10.)
      *
-     * @throws java.io.IOException if the store could not make the removal durable; the peer is then
-     *   still trusted, and the caller must say so rather than report success.
+     * Returns what the store achieved ([TrustedPeerStore.forget], SEC-007): the pin leaves what this process
+     * trusts first and unconditionally, and [ForgetOutcome.NOT_PERSISTED] says that storage did not follow —
+     * the caller must say so rather than report success.
      */
-    fun forget(peerId: PeerId) {
-        synchronized(lock) { trustedPeers.forget(peerId) }
-    }
+    fun forget(peerId: PeerId): ForgetOutcome = synchronized(lock) { trustedPeers.forget(peerId) }
 
     /**
      * The decision that actually applies to [outcome] now. For a `Trusted` handshake verdict the pin is

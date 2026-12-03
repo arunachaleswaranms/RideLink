@@ -6,21 +6,31 @@ import com.ridelink.core.playback.PlaybackCommandHeader
 import com.ridelink.core.playback.PlaybackMessage
 import com.ridelink.core.playback.QueueMessage
 import com.ridelink.core.playback.SharedQueueItem
+import com.ridelink.core.protocol.TransferBounds
+import com.ridelink.core.protocol.TransferMessage
 import com.ridelink.core.resync.ResyncMessage
 import com.ridelink.core.resync.ResyncPlaybackSnapshot
 import com.ridelink.network.control.ControlEvent
+import com.ridelink.network.control.ControlSessionManager
+import com.ridelink.network.control.TestPeer
 import com.ridelink.network.control.TestSessions
 import com.ridelink.network.playback.PlaybackSink
 import com.ridelink.network.playback.QueueSink
 import com.ridelink.network.resync.ResyncSink
+import com.ridelink.network.transfer.BulkServeOutcome
+import com.ridelink.network.transfer.BulkTransportManager
+import com.ridelink.network.transfer.ChunkSource
+import com.ridelink.network.transfer.TransferSink
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.test.Test
 import kotlin.test.assertTrue
@@ -189,8 +199,104 @@ class CrossPlatformInteropTest {
         File(dir, "android-reconnected").writeText("ready")
         report["receivedPlaybackStateAfterReconnect"] =
             await(60_000) { inbox.playbackStateDescription } ?: "none"
+        serveOneTransfer(dir, scope, peer, manager, second.authGeneration, report)
         report["ok"] = true
         manager.shutdown()
+    }
+
+    /**
+     * SEC-005 across the two implementations (ADR-023, ADR-030 §5): this half is the **provider**.
+     * The iOS half asks for a deterministic payload with a real `TRANSFER_REQUEST`; this side answers
+     * with a real `TRANSFER_OFFER` carrying a single-use token from the production
+     * [BulkTransportManager], and serves the bytes on a second, SPKI-pinned TLS connection. Before the
+     * real fetch the iOS half sends hostile connections at the bulk port — bytes that are not TLS, and
+     * a TLS client with an identity that is not the peer's — and the transfer must still complete:
+     * a refused bulk connection ends that connection, not the transfer.
+     */
+    private suspend fun serveOneTransfer(
+        dir: File,
+        scope: CoroutineScope,
+        peer: TestPeer,
+        manager: ControlSessionManager,
+        generation: Long,
+        report: MutableMap<String, Any>,
+    ) {
+        val payload = transferPayload()
+        val expectedHash = ContentHash("sha256:" + MessageDigest.getInstance("SHA-256").digest(payload).toHex())
+        report["transferContentHash"] = expectedHash.value
+        report["transferSizeBytes"] = payload.size
+        val transfers = TransferInbox()
+        manager.transfer.sink = transfers
+        File(dir, "android-transfer-ready").writeText("ready")
+
+        val request = await(60_000) { transfers.request } ?: error("the iOS half never sent TRANSFER_REQUEST")
+        report["receivedTransferRequestHash"] = request.contentHash.value
+        check(request.contentHash == expectedHash) { "the iOS half asked for a different payload" }
+
+        val bulk = BulkTransportManager(peer.channel(), { System.nanoTime() / 1_000 })
+        try {
+            val bulkPort = bulk.ensureListening()
+            val token = bulk.issueToken(request.transferId, generation)
+            val chunkCount = (payload.size + TransferBounds.CHUNK_SIZE - 1) / TransferBounds.CHUNK_SIZE
+            val peerSpki = requireNotNull(manager.currentPeerSpki) { "no authenticated peer to pin the bulk connection to" }
+            var next = 0
+            val served =
+                scope.async {
+                    bulk.serve(
+                        transferId = request.transferId,
+                        expectedPeerSpki = peerSpki,
+                        currentGeneration = { manager.currentAuthGeneration },
+                        expectedChunkCount = chunkCount.toLong(),
+                        source =
+                            ChunkSource {
+                                if (next >= chunkCount) {
+                                    null
+                                } else {
+                                    val from = next * TransferBounds.CHUNK_SIZE
+                                    next += 1
+                                    payload.copyOfRange(from, minOf(from + TransferBounds.CHUNK_SIZE, payload.size))
+                                }
+                            },
+                    )
+                }
+            report["sentTransferOffer"] =
+                manager.transfer.send(
+                    TransferMessage.Offer(
+                        transferId = request.transferId,
+                        sizeBytes = payload.size.toLong(),
+                        chunkSize = TransferBounds.CHUNK_SIZE,
+                        chunkCount = chunkCount,
+                        bulkPort = bulkPort,
+                        bulkToken = token,
+                    ),
+                )
+            val outcome = withTimeoutOrNull(60_000) { served.await() }
+            report["bulkServeOutcome"] = outcome?.name ?: "TIMED_OUT"
+            report["bulkRefusedConnections"] = bulk.refusedConnections
+            val result = await(60_000) { transfers.result }
+            report["receivedTransferResult"] =
+                result?.let { "ok=${it.ok} sha256=${it.sha256?.value ?: "none"}" } ?: "none"
+            assertTrue(outcome == BulkServeOutcome.OK, "the bulk transfer did not complete: $outcome")
+        } finally {
+            bulk.close()
+        }
+    }
+
+    private class TransferInbox : TransferSink {
+        @Volatile var request: TransferMessage.Request? = null
+
+        @Volatile var result: TransferMessage.Result? = null
+
+        override fun submit(
+            message: TransferMessage,
+            generation: Long,
+        ) {
+            when (message) {
+                is TransferMessage.Request -> request = message
+                is TransferMessage.Result -> result = message
+                else -> Unit
+            }
+        }
     }
 
     private fun connectedEvents(events: MutableList<ControlEvent>): List<ControlEvent.Connected> =
@@ -271,6 +377,13 @@ class CrossPlatformInteropTest {
     private companion object {
         const val POLL_MS = 25L
         const val RECONNECT_SETTLE_MS = 300L
+
+        /** Mirrored byte for byte by the Swift half: four chunks, the last one short. */
+        const val TRANSFER_SIZE_BYTES = 200_000
+
+        fun transferPayload(): ByteArray = ByteArray(TRANSFER_SIZE_BYTES) { i -> ((i * 31 + 7) % 251).toByte() }
+
+        fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }
 
         /** Mirrors `SyncTestValues.ulid(8)`/`hash(8)` on the Swift side: valid ULID, valid digest. */
         const val QUEUE_ITEM_ID = "01J9Z4M0Q7XK2V8R3T6Y1N0008"

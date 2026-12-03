@@ -18,6 +18,16 @@ import kotlin.test.assertEquals
 
 /** Runs `protocol/vectors/manifest-paging-errors/manifest_paging_errors_vectors.json` — PROTOCOL §8.1 / ADR-013. */
 class ManifestPagingErrorsVectorTest {
+    private val doc: JsonObject = Vectors.load("manifest-paging-errors/manifest_paging_errors_vectors.json").jsonObject
+
+    /** SEC-012: the file's own filler, so a filler entry's staged cost is the generator's exactly. */
+    private val filler: JsonObject = doc["entry_filler"]!!.jsonObject
+
+    private fun text(
+        o: JsonObject,
+        key: String,
+    ): String = (o[key] ?: filler[key]!!).jsonPrimitive.content
+
     /**
      * These vectors' entries carry only `content_hash`/`quick_id` (the two fields the digest
      * actually reads) — everything else is filler so [ManifestEntry] can be constructed at all.
@@ -31,15 +41,15 @@ class ManifestPagingErrorsVectorTest {
         return ManifestEntry(
             contentHash = contentHash,
             quickId = QuickId(o["quick_id"]!!.jsonPrimitive.content),
-            workKey = "k",
-            title = "t",
-            artist = "a",
-            album = "al",
+            workKey = text(o, "work_key"),
+            title = text(o, "title"),
+            artist = text(o, "artist"),
+            album = text(o, "album"),
             durationMs = 1000,
-            codec = "mp3",
+            codec = text(o, "codec"),
             bitrateKbps = 128,
             sizeBytes = 1000,
-            filename = "f.mp3",
+            filename = text(o, "filename"),
             hasArtwork = false,
         )
     }
@@ -79,8 +89,16 @@ class ManifestPagingErrorsVectorTest {
         }
 
     @Test
+    fun `the SEC-012 constants are the ones the file pins`() {
+        val constants = doc["constants"]!!.jsonObject
+        assertEquals(constants["max_items"]!!.jsonPrimitive.long, ManifestStagingLimits.MAX_ITEMS)
+        assertEquals(constants["max_staged_bytes"]!!.jsonPrimitive.long, ManifestStagingLimits.MAX_STAGED_BYTES)
+        assertEquals(constants["item_overhead_bytes"]!!.jsonPrimitive.long, ManifestStagingLimits.ITEM_OVERHEAD_BYTES)
+        assertEquals(ManifestStagingLimits(), ManifestStagingLimits.DEFAULT)
+    }
+
+    @Test
     fun runVectors() {
-        val doc = Vectors.load("manifest-paging-errors/manifest_paging_errors_vectors.json").jsonObject
         val rows = doc["rows"]!!.jsonArray
         var checked = 0
         for (element in rows) {
@@ -90,7 +108,11 @@ class ManifestPagingErrorsVectorTest {
             val events = (row["events"] as JsonArray).map { eventFrom(it.jsonObject) }
             val expect = row["expect"]!!.jsonObject
 
-            val machine = ManifestSyncStateMachine(previousRevision)
+            val limits =
+                row["limits"]?.jsonObject?.let {
+                    ManifestStagingLimits(it["max_items"]!!.jsonPrimitive.long, it["max_staged_bytes"]!!.jsonPrimitive.long)
+                } ?: ManifestStagingLimits.DEFAULT
+            val machine = ManifestSyncStateMachine(previousRevision, limits)
             var lastError: ManifestSyncError? = null
             var committed = false
             for (event in events) {
@@ -108,7 +130,7 @@ class ManifestPagingErrorsVectorTest {
             assertEquals(expect["final_revision"]!!.jsonPrimitive.long, machine.liveRevision, "vector $name: final_revision")
             checked += 1
         }
-        assertEquals(21, checked, "expected 21 rows")
+        assertEquals(35, checked, "expected 35 rows")
     }
 
     private fun wireErrorName(error: ManifestSyncError?): String? =
@@ -117,5 +139,6 @@ class ManifestPagingErrorsVectorTest {
             ManifestSyncError.SEQUENCE_ERROR -> "manifest_sequence_error"
             ManifestSyncError.DIGEST_MISMATCH -> "manifest_digest_mismatch"
             ManifestSyncError.INCOMPLETE -> "manifest_incomplete"
+            ManifestSyncError.RESOURCE_LIMIT -> "manifest_resource_limit"
         }
 }

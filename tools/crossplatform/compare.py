@@ -88,6 +88,29 @@ def main(directory):
           f"and a PLAYBACK_STATE crossed under the successor generation: "
           f"{android.get('receivedPlaybackStateAfterReconnect')}")
 
+    # PROTOCOL §8.2, ADR-023 and ADR-030 §5 (SEC-005): a real file transfer from the Kotlin provider
+    # to the Swift requester over a second, SPKI-pinned TLS connection, after two hostile connections
+    # reached the provider's bulk port first.
+    check(ios.get("sentTransferRequest") is True
+          and android.get("receivedTransferRequestHash") == ios.get("transferContentHash"),
+          "the iOS TRANSFER_REQUEST decoded on Android for the same content hash")
+    check(android.get("sentTransferOffer") is True and str(ios.get("receivedOffer", "")).startswith("size="),
+          f"the Android TRANSFER_OFFER decoded on iOS: {ios.get('receivedOffer')}")
+    check(ios.get("junkProbeClosed") is True and ios.get("wrongIdentityProbeClosed") is True,
+          "both hostile bulk connections (not TLS; TLS with the wrong identity) were closed by the provider")
+    check(isinstance(android.get("bulkRefusedConnections"), int) and android.get("bulkRefusedConnections") >= 1,
+          f"the provider refused the wrong-identity connection and kept waiting "
+          f"(refused={android.get('bulkRefusedConnections')})")
+    check(android.get("bulkServeOutcome") == "OK" and ios.get("bulkFetchOutcome") == "ok",
+          f"the transfer completed on both sides (serve={android.get('bulkServeOutcome')}, "
+          f"fetch={ios.get('bulkFetchOutcome')})")
+    check(ios.get("bulkReceivedSha256") == android.get("transferContentHash")
+          and ios.get("bulkReceivedBytes") == android.get("transferSizeBytes"),
+          f"the bytes arrived intact ({ios.get('bulkReceivedBytes')} bytes, "
+          f"{str(ios.get('bulkReceivedSha256'))[:19]}…)")
+    check(str(android.get("receivedTransferResult", "")).startswith("ok=true"),
+          f"the iOS TRANSFER_RESULT decoded on Android: {android.get('receivedTransferResult')}")
+
     if FAILURES:
         print(f"\n{len(FAILURES)} comparison(s) failed")
         return 1

@@ -90,6 +90,10 @@ that expiry never masquerades as rotation.
 
 ## Amendment A1 — 19 October 2026 — *Forget peer* is a user-visible control, and it cannot be bypassed
 
+*Point 2's "a removal that cannot be made durable throws and leaves the record trusted" is superseded by
+Amendment A10 (memory first, as Amendment A4 point 5). Point 4's absent-pin rule is narrowed by Amendment A10
+point 3.*
+
 **Found on two physical Android phones** (Phase 9B-A full qualification; STATUS §4 problem 126;
 [evidence](../PHASE9BA_ANDROID_ANDROID_FULL_QUALIFICATION.md#13-defects-found-in-this-run)). The
 decision above makes "forget the peer, pair again, fresh SAS on both screens" the **only** recovery
@@ -253,3 +257,279 @@ The recovery is:
     status read, and `sessionBegan()` beside the transition) are performed by the test in the same
     order, not executed from the coordinator itself.
   - **Physical:** pending.
+
+## Amendment A3 — 29 November 2026 — who asked decides what a refused handshake means (Phase 3B security policy, Decision 1)
+
+**Approved by the product owner** after the Phase 3B acceptance review (options (b) and (c) of its
+Decision 1). ADR-012's decision stands exactly as written: a different key fails the pin, is never
+auto-re-paired, and reaches the user as a security warning. What this amendment decides is something
+ADR-012 never said — **which refusals may reach the screen, and how often** — because ADR-030 made it
+cheap for any host on the Wi-Fi to cause one.
+
+**The defect it closes** (STATUS §4 problem 146's residual, pre-existing since Phase 1b). An inbound
+`HELLO` refused while nothing held the session slot raised the same `HandshakeRefused` event as this
+phone's own refused dial. That event is a security alert, and in `PAIRING` the trust gate maps it to
+`PairingRejectedOrTimeout`. So any host could put an alert on screen as often as it liked during
+discovery and reconnection, and — in the window between this phone selecting a peer and its own dial
+landing — knock the session out of `PAIRING`, no knowledge required (a malformed `HELLO` is enough).
+
+**Decision.**
+
+1. **Origin is part of the event.** This phone's own dial being refused is
+   `HandshakeRefused` — the user's own attempt failed, against the peer it meant to reach. A connection
+   that *reached* this phone being refused is `UnsolicitedHandshakeRefused`. Both carry the PROTOCOL
+   §4.6 code; both still send the peer its `ERROR` and close.
+2. **An unsolicited refusal never changes session state.** The trust gate maps it to no transition in
+   every status (ADR-019 Amendment A3). It cannot end a pairing, a dial in flight, discovery, or a
+   reconnect. The same now holds while a pairing holds the slot — ADR-030 Amendment A1's quiet path is
+   subsumed: the refusal is reported, and still cannot move anything.
+3. **At most one unsolicited alert per class per discovery session.** Every unsolicited refusal is
+   logged and counted (`suppressedUnsolicitedAlerts`); only the first of each class in a discovery
+   session reaches the screen. A dismissal does not re-arm the latch; a new discovery session (Start,
+   or Retry out of `DISCONNECTED`) does.
+4. **Suppression never hides a trusted-peer security failure.**
+   - `pin_mismatch` — a stored peer's `peer_id` with a different key — is a **class of its own**. A
+     stranger's malformed, `certificate_invalid` or `identity_mismatch` `HELLO` spends only the other
+     class, so it can never use up the one alert a trusted-identity mismatch is owed.
+     `identity_mismatch` is deliberately *not* in the trusted class: it says a `HELLO` contradicted its
+     own certificate, which any host can produce, so it would let a stranger silence the real warning.
+   - A `pin_mismatch` on screen is **never replaced** by a lesser alert — not an unsolicited one, not
+     this phone's own refused dial, not a failed pairing. Only the user's dismissal, or another
+     `pin_mismatch`, removes it.
+   - Solicited refusals — this phone's dial to the peer it selected, every reconnect attempt — are
+     surfaced exactly as before, every time, and still end `PAIRING`. A `pin_mismatch` on the intended
+     peer is therefore always shown.
+5. **Admission refusals stay silent** (ADR-030 rule 30): an inbound connection refused before its
+   handshake is judged — bounds, rate limit, an unknown identity on a phone that already trusts a
+   peer (ADR-030 Amendment A2) — raises nothing.
+
+The rules are pure and mirrored — `core.security.SecurityAlertGate` / `RideLinkCore.SecurityAlertGate`
+— and pinned by the `security_alerts` rows of `protocol/vectors/connection-admission/`. The coordinators
+only route events into it. **No wire change**: no message, field or code moved.
+
+**What a stranger can still do:** put at most two alerts on screen per discovery session (one per
+class), the second only by presenting a stored peer's `peer_id` — which is exactly the case the user
+must hear about. Repeats are visible in diagnostics as a count, never as alerts.
+
+**Regressions** (both platforms): `ExplicitPairingModeTest[s]` — an inbound malformed `HELLO` while
+this phone's own dial is in flight leaves the FSM in `PAIRING` and the real first meeting completes; an
+impostor's `pin_mismatch` during a reconnect leaves `RECONNECTING` alone, is reported with its code,
+and the real peer reconnects. `SessionCoordinatorSecurityAlertTest` (Android; iOS has no app test
+bundle, so its coordinator only wires the shared gate) — one alert per discovery session, a stranger's
+refusals never hide a `pin_mismatch`, nothing lesser displaces it, and this phone's own refused dial
+still ends `PAIRING`. Turning inbound refusals back into `HandshakeRefused` turns 6 Android / 5 iOS of
+these red.
+
+## Amendment A4 — 29 November 2026 — a trusted phone can be forgotten, and forgetting it is real (SEC-007)
+
+*Point 1's "whenever a trusted phone is stored" and point 2's coordinator wiring (a forget ending a connected or
+reconnecting session) are superseded by Amendment A10: Forget is offered in `IDLE` only, as Amendment A1 point 3
+decided, and the control-plane revocation is kept without a production caller.*
+
+ADR-012 has always said a changed key is resolved by "an explicit forget, which is a user action", and
+both coordinators have carried a `forgetPeer` since Phase 1b — with **no UI that reached it, a store
+that swallowed a failed write, and nothing that touched a session the forgotten phone still held**. So a
+user whose pillion reinstalled saw "forget this phone and pair again" with nothing to tap, a lost or
+compromised phone stayed trusted for ever, and the one code path that did forget was unsafe in three
+ways. This amendment makes the forget the decision ADR-012 already assumed it was. Nothing about the pin
+itself changes: a different key is still `pin_mismatch`, never replaced, never auto-re-paired.
+
+**Decision.**
+
+1. **The user action.** Android and iOS show **Paired phones** whenever a trusted phone is stored: every
+   record (several are possible since ADR-030 Amendment A2), named by the name that phone reported (A5)
+   beside the key's 6-hex fingerprint, each with **Forget**, which asks for confirmation and states the
+   consequences. Nothing else — music, the transfer cache, settings — is touched.
+2. **Order: the pin first, then the sessions.** `TrustedPeerStore.forget` removes the record from what
+   this process trusts **first and unconditionally**, and only then persists. Then the control plane's
+   revocation (Android `PeerRevocation`, reached as `controlSessionManager.revocation`; iOS
+   `ControlSessionManager.revokePeer`) ends what that phone still holds:
+   - its **authenticated connection** — `BYE user_ended` to the peer, then ended locally exactly as a
+     peer's `BYE` is: one `LinkLost(BYE)` naming the retired authentication generation. Every subscriber
+     already retires a session through that boundary, so voice stops, the bulk listener closes, every
+     bulk token dies with its generation (ADR-023), the active download fails and its `.part` is deleted,
+     and the session FSM goes to `ENDING` — a deliberate end, never a reconnect;
+   - the **listening lifetime** it owns while its link is down (`RECONNECTING`) — reported as
+     `OWNS_LIFETIME`, and the coordinator ends the session exactly as a user's End does
+     (`endSession()`: `ENDING`, the ADR-026 teardown, whose `shutdown()` stops the reconnect ladder);
+   - and nothing more is promoted in that lifetime, so the forgotten phone cannot slip back in while the
+     session tears down.
+3. **A stale pin decision cannot take the slot.** The pin is decided during `HELLO`; promotion follows a
+   300 ms grace period. Promotion now **re-proves** the stored pin under the same lock (Android
+   `stateLock`, iOS actor isolation with no suspension) that `revokePeer` takes. Because the store forgets
+   before `revokePeer` runs, every candidate either took the slot before the revocation — and is ended by
+   it — or meets a store without the pin and is refused `untrusted_peer`.
+4. **Nothing in flight can restore a revoked pin.** The one refresh path (`PairingSucceeded`'s
+   `last_seen_at`, consumed asynchronously on Android) used `remember`, which re-created a record the user
+   had just forgotten. It is now `TrustedPeerStore.touch`, which refreshes only a record that still pins
+   that exact key and **never creates one**. `PairingExchange` remains the only writer of a new pin, and it
+   writes only after both users confirm the six digits.
+5. **Persistence is reported, never assumed.** `forget` returns `FORGOTTEN`, `NOT_STORED` or
+   `NOT_PERSISTED`. `NOT_PERSISTED` means untrusted *now* but the file still names the phone, so a
+   restart could trust it again; the UI says exactly that and offers **Try again**, and a retry rewrites
+   the file even though memory already forgot. Any later successful write also drops it. iOS keeps
+   SEC-006's rule: with the backup exclusion unavailable, a forget rewrites the file from what it already
+   held minus the peer — adding nothing — and reports `NOT_PERSISTED` only if even that write fails.
+6. **The last phone forgotten restores first meeting.** With no record stored, `PairingPermission`
+   (ADR-030 Amendment A2) needs no pairing mode, exactly as for a new install. With others stored, a
+   forgotten phone is an unknown identity and needs **Pair a new phone**.
+7. **Recovery is revoke, then six digits.** After a reinstall or key change: forget the phone (on both
+   phones, which the confirmation text says), then pair; the fresh exchange writes a fresh pin. A phone
+   forgotten on one side only and still trusting the other is offered the six digits — it is **never** a
+   silent connect — and nothing is written until both users confirm.
+
+**No wire change**: `BYE user_ended` and `ERROR untrusted_peer` are existing values. The session FSM and
+`SessionGate` are unchanged — a revocation is the existing `LinkLost(BYE)` route.
+
+**Regressions.** `PeerRevocationTest` / `PeerRevocationTests` (6 each, real TLS 1.3): forgetting a
+connected phone ends its session on both phones with the retired generation named and no live generation
+left, and it cannot reconnect in that lifetime or the next; forgetting the last phone restores first
+meeting and re-pairing needs the six digits; a phone forgotten on one side is offered six digits, never a
+silent connect; a pin forgotten between handshake and promotion cannot take the slot; forgetting the owner
+of a reconnecting session reports it and refuses its reconnect; forgetting a phone that owns nothing
+changes nothing.
+`TrustedPeerPersistenceTest` / `TrustedPeerRevocationStoreTests`: one forgotten and the rest kept across a
+restart, the last forgotten, a write failure reported and retried, `touch` never restoring, the recovery
+path. `SessionCoordinatorSecurityAlertTest` (Android): the outcome reaches the caller, the list updates,
+and a `PairingSucceeded` consumed after the forget does not bring the pin back. Every one failed against
+the pre-change behaviour restored by mutation (TEST_PLAN "Phase 3C security additions").
+
+STATUS §4 problems 148 (this amendment) and 149 (A5).
+
+**Residual risks.** (a) Revocation is local: the forgotten phone still trusts this one until its own user
+forgets it; it can reach the six-digit prompt (no pairing mode needed only if this phone has nothing else
+stored) but can never complete without both users. (b) `NOT_PERSISTED` followed by a crash before a retry
+leaves the pin on disk; the UI says so. (c) The iOS coordinator and its view live in the app target, which
+has no unit-test bundle (a limitation STATUS already records); the iOS decisions under them are tested in
+`RideLinkPlatform`, and the coordinator's `forgetPeer` mirrors Android's tested one line for line. (d) The
+coordinator's `endSession()` for a reconnecting owner is exercised by reading the code and by the FSM's
+existing `RECONNECTING --UserEnded--> ENDING` coverage, not by a dedicated test.
+
+**Implementation note (Android).** `ControlSessionManager` sits exactly at detekt's `LargeClass` ceiling
+(STATUS §4 problem 18, whose `PairingController` split belongs in a refactor-only change), so revocation is
+the separate `PeerRevocation` class, reached through an extension property, and reads the manager's
+session state under its `stateLock` through members widened from `private` to `internal`; the lifetime flag
+and the promotion re-check live in `CandidateGate` beside the rest of lifetime admission. No threshold moved.
+
+## Amendment A5 — 29 November 2026 — a display name is untrusted text, and is shown as such (SEC-009)
+
+ADR-012 already says a certificate subject is "attacker-chosen, unauthenticated, meaningless". The same
+is true of `PAIR_REQUEST.display_name`, but it went to the six-digit prompt, the stored record and the UI
+**verbatim**: a peer could send line breaks to push the digits off the card, RLO/LRI controls to make text
+render reversed (including text posing as digits), invisible characters to make two names look identical,
+or 200 KiB of text to every place the name is stored or drawn.
+
+**Decision.**
+
+1. **One pure, mirrored rule**, `DisplayNamePolicy.sanitize` (`core.security` / `RideLinkCore.Security`),
+   pinned by the new generated set `protocol/vectors/display-name/` (60 rows), applied over Unicode
+   **scalar values** — the one measure the JVM, Swift and Python agree on:
+   1. tab, CR, LF, VT, FF, NEL, LS, PS and the Unicode space separators become one ASCII space;
+   2. removed: C0/C1 controls and DEL; every bidi embedding, override, isolate and mark (U+061C,
+      U+200E–F, U+202A–E, U+2066–9); zero-width and invisible format characters (U+00AD, U+180E,
+      U+200B, U+2060–4, U+206A–F, U+FEFF); Hangul fillers; interlinear annotation marks; the tag block
+      U+E0000–7F; surrogates; U+FFFE/U+FFFF. **ZWJ and ZWNJ are kept** — Persian, Indic scripts and
+      emoji need them — as are every script, combining marks, emoji, variation selectors and private use;
+   3. NFC;
+   4. runs of spaces collapse, leading and trailing spaces go;
+   5. at most **64 scalars** (≤ 256 bytes of UTF-8); a longer name keeps 63, drops a dangling space/ZWJ/
+      ZWNJ and ends in "…" so the cut is visible. Empty stays empty and the UI shows a neutral label.
+   An explicit code-point list rather than a Unicode-category lookup, because category tables move with
+   the Unicode version, which differs between the JDK, iOS and Python, and a name must sanitise
+   identically on both phones.
+2. **Where.** At the one place a peer-chosen name enters (`PairingExchange.onPairRequest`), so the prompt,
+   the stored record and any log line see the same text; and again when a stored record is read or
+   written, so a name stored before this rule is shown by it. `HELLO.display_name` is sent but never read
+   by a receiver, on either platform.
+3. **How it is shown.** The pairing card reads "Name reported by the other phone: …" — one line, clipped —
+   and says that any phone can report any name and only the six digits show which phone this is. Paired
+   phones shows the name beside the key fingerprint.
+4. **It is never a signal.** No authentication, authorisation, pairing or admission decision reads a
+   display name; the six-digit flow is unchanged.
+
+**No wire change**: the field, its type and its position are unchanged; what a receiver *does* with it is
+local. **Residual:** confusable *letters* (Cyrillic "а" for Latin "a") are not folded — doing so would
+damage legitimate names, and the name is labelled as unverified precisely because a lookalike is
+possible; the six digits and the key fingerprint are what identify a phone.
+
+## Amendment A10 — 3 December 2026 — integration: Forget is offered in `IDLE` only, its outcome is memory first, and promotion re-proves the pin once
+
+**Context.** The security remediation (Amendments A3–A9; SEC-001 to SEC-012) was developed from `4104e81` in
+parallel with `origin/main`'s Amendments A1 and A2 (STATUS §4 problem 126). Both built *Forget peer*
+independently, and the two designs disagree in four places. Integrating them (`security/integration-main`)
+needed a product decision on two of them, which the product owner made on 3 December 2026. This amendment
+records all four. Amendments A1–A9 are otherwise unchanged; the supersession pointers under A1 and A4 say
+which sentences no longer hold.
+
+### Decision
+
+1. **When: only in `IDLE`** (product decision; Amendment A1 point 3 and Amendment A2 stand). The coordinator
+   refuses a forget in every other status (`REFUSED_SESSION_ACTIVE` / `.refusedSessionActive`), the button is
+   disabled with its reason, and iOS's `ForgetPeerFence` still orders the write against the next session
+   start. A forget therefore **never ends a session**: Amendment A4 point 2's coordinator wiring (ending a
+   connected session through revocation, and calling `endSession()` for a reconnecting owner) is not
+   integrated, so `retireSession` stays the one teardown owner (ADR-026). The control plane's own revocation —
+   Android `PeerRevocation`, iOS `ControlSessionManager.revokePeer`, the lifetime-revoked flag, `BYE user_ended`
+   and then the `LinkLost(BYE)` boundary, bounded by Amendment A8 — is **kept with its tests** as a property of
+   the control plane. It has no production caller.
+2. **Persistence: memory first** (product decision; Amendment A4 point 5 stands, Amendment A1 point 2's
+   "throws and leaves the record trusted" is superseded). `TrustedPeerStore.forget` removes the record from
+   what the process trusts first, then persists, and returns `FORGOTTEN`, `NOT_STORED` or `NOT_PERSISTED`;
+   nothing is thrown. The coordinator's result is `FORGOTTEN`, `NOT_STORED`, `NOT_PERSISTED` or
+   `REFUSED_SESSION_ACTIVE` (`FAILED` is gone). `NOT_PERSISTED` is never worded as done: the phone has left the
+   list, so the *Paired phones* section keeps it on screen with "may be trusted again after RideLink restarts"
+   and **Try again** until a retry is saved. On iOS, `ControlSessionManager.forgetTrustedPeer(_:admittedBy:)`
+   returns `ForgetOutcome?`: `nil` when the fence refused the write (Amendment A2), otherwise the store's
+   outcome; the write still runs under the fence's lock.
+3. **Promotion re-proves the pin once, and an absent pin is pairing only where pairing is permitted.**
+   Amendment A1 point 4 (`PeerTrust.recheck` at promotion) and Amendment A4 point 3 (re-proof under the
+   admission lock) are the same check, and are now one: the verdict that applies *now* decides both admission
+   and what the promoted connection does. Its three outcomes:
+   - **still pinned** is `Trusted`;
+   - **forgotten** is an unknown identity: `PairingRequired` — PROTOCOL §4.5's code, never a silent connect —
+     **only where ADR-030 Amendment A2 admits any unknown identity** (no trusted peer stored, or the user's
+     explicit pairing mode open), and `untrusted_peer` otherwise. Main's re-check alone would have offered the
+     six digits to any forgotten identity on a phone that still trusts another, bypassing explicit pairing mode;
+     Amendment A4's alone would have refused the forgotten phone even where a first meeting is legitimate. A
+     forgotten identity that owns the listening lifetime (ADR-030 §2) is `untrusted_peer` regardless;
+   - **replaced** is refused `pin_mismatch` exactly as the handshake would have refused it — this phone's own
+     dial as `HandshakeRefused` (shown), a connection that reached this phone as `UnsolicitedHandshakeRefused`
+     (Amendment A3: its own alert class, never a transition), and never as `PairingFailed`, since no pairing
+     started.
+
+   Android decides it under `stateLock` (`CandidateGate.currentPinDecision` feeding `CandidateGate.decide`),
+   then re-proves a trusted verdict once more atomically with `PeerTrusted` and activation
+   (`TrustRevocationGate.admit`), failing closed. iOS decides it in one synchronous stretch of the
+   `ControlSessionManager` actor, which `forgetTrustedPeer` is isolated to, with no suspension before
+   `activateAuthenticatedSession`.
+4. **A promotion ends the reconnect run; only an authentication refills its budget.** STATUS §4 problem 125
+   made `promote` end any ladder in progress (`connectionPromoted()`), which also refilled the 120 s budget;
+   SEC-002 (CLAUDE.md rule 30) refills it only when a session passes the trust gate, so that a slot taken by a
+   pairing nobody confirms cannot. Both hold: `promote` calls `connectionPromoted(refillBudget = false)` /
+   `connectionPromoted(refillBudget: false)`, adjacent to the ownership change as problem 125 requires, and
+   `activateAuthenticatedSession` calls `reset()`. On iOS the reset is now synchronous, because the controller
+   is a lock rather than an actor since problem 125.
+
+**No wire change, and no vector moved.** `recheck` is the pin half of `decide`, already pinned by
+`vectors/identity/`; `PairingPermission` is pinned by `vectors/connection-admission/`.
+
+### Verification (software only; physical verification is pending)
+
+- `ForgetPeerTrustGateTest` / `ForgetPeerTrustGateTests` (real TLS 1.3): the replaced-pin case now expects
+  `UnsolicitedHandshakeRefused(pin_mismatch)` and no `PairingRequired`/`PairingFailed`; the other three cases
+  are unchanged and pass, because each forgets the only stored peer, where a first meeting is permitted.
+- `ForgetPeerSessionRaceTests` (iOS): unchanged in substance; a refused write is now `nil` and an admitted one
+  `.forgotten`. Its `pin_mismatch` recovery case has the reinstalled phone dial A, so A's refusal is now awaited
+  as `.unsolicitedHandshakeRefused(pin_mismatch)` (Amendment A3) instead of `.handshakeRefused`; the rest of the
+  recovery — *Stop searching*, *Forget* in `.idle`, a fresh code confirmed on both screens — is unchanged.
+- `SessionCoordinatorForgetPeerTest` (Android, real coordinator): the persistence-failure case is rewritten to
+  the memory-first contract — `NOT_PERSISTED`, untrusted now and gone from the list, another phone's record
+  untouched, and a retry `FORGOTTEN` then `NOT_STORED`. Its pairing case now writes the pin where PROTOCOL §4.5's
+  exchange does, because the coordinator only `touch`es on `PairingSucceeded`.
+- `FileTrustedPeerStoreForgetTests` (iOS): the store-level failure case is rewritten the same way.
+- `PeerRevocationTest` / `PeerRevocationTests`, `TrustedPeerPersistenceTest` / `TrustedPeerRevocationStoreTests`
+  and `SessionCoordinatorSecurityAlertTest` are kept.
+- `ReconnectPolicyTest` / `ReconnectPolicyTests`: main's problem 125 cases pass `refillBudget = true`; a new case
+  proves a non-refilling promotion ends the run, leaves the spent budget for `reset()`, and still ends a
+  parked run.
+- `UiLabelsTest` / `UiPresentationTests`: `NOT_PERSISTED` is never worded as done and offers the retry.

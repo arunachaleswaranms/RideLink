@@ -120,7 +120,7 @@ public enum UiPresentation {
         }
     }
 
-    // MARK: - Paired phones (STATUS §4 problem 126, ADR-012 Amendment A1)
+    // MARK: - Paired phones (STATUS §4 problem 126, SEC-007; ADR-012 Amendments A1, A4 and A10)
 
     /// Why *Forget* is disabled in `status`, or nil when it is offered. Reads the same `ForgetPeerPolicy`
     /// the coordinator enforces, so the button and the refusal cannot disagree. Mirrors Android's
@@ -142,11 +142,16 @@ public enum UiPresentation {
             + "other phone too. This phone's own identity, your music and your settings are not changed."
     }
 
+    /// What a forget's result tells the user; nil when the list itself already says it. Never "done" unless it
+    /// was (SEC-007): `.notPersisted` says the phone may be trusted again after a restart, and offers the retry.
     public static func forgetPeerResultLabel(_ result: ForgetPeerResult) -> String? {
         switch result {
         case .forgotten: return nil
+        case .notStored: return "That phone was already forgotten."
+        case .notPersisted:
+            return "This phone no longer trusts it for now, but RideLink could not save the change, so it may be "
+                + "trusted again after RideLink restarts. Try again."
         case .refusedSessionActive: return "End the session first, then forget the phone."
-        case .failed: return "Could not forget the phone. It is still trusted. Try again."
         }
     }
 
@@ -154,7 +159,7 @@ public enum UiPresentation {
     public static let pinMismatchExplanation =
         "The other phone's identity key has changed. That happens after a reinstall — but it is "
             + "also what an impersonation attempt looks like. RideLink will not reconnect until you "
-            + "forget this phone under Paired phones, on both phones, and pair again with a new code."
+            + "forget this phone under Paired phones, on both phones, and pair again, comparing the six digits."
 }
 
 /// The one session button's four meanings (`UiPresentation.sessionAction`). Mirrors Android's
