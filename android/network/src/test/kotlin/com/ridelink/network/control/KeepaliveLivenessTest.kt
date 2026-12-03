@@ -136,7 +136,7 @@ class KeepaliveLivenessTest {
             val live = connect(scope)
             reader(live)
             val lostAfterMs = lossWithin(live, LOSS_BOUND_MS)
-            println("P141-ANDROID keepalive, never answered: LinkLost after ${lostAfterMs}ms")
+            println("P158-ANDROID keepalive, never answered: LinkLost after ${lostAfterMs}ms")
             assertNotNull(lostAfterMs, "a peer that never answers PING must lose its session")
             assertEquals(LinkLossReason.NETWORK, live.losses().first().reason)
             assertNull(live.sut.liveAuthenticatedGeneration)
@@ -161,7 +161,7 @@ class KeepaliveLivenessTest {
                     }
                 }
             val lostAfterMs = lossWithin(live, LOSS_BOUND_MS)
-            println("P141-ANDROID keepalive, unsolicited PONGs (${sent.get()} sent): LinkLost after ${lostAfterMs}ms")
+            println("P158-ANDROID keepalive, unsolicited PONGs (${sent.get()} sent): LinkLost after ${lostAfterMs}ms")
             sender.cancel()
             assertNotNull(lostAfterMs, "unsolicited PONGs kept a peer that never answers PING alive for ${LOSS_BOUND_MS}ms")
             assertEquals(LinkLossReason.NETWORK, live.losses().first().reason)
@@ -190,7 +190,7 @@ class KeepaliveLivenessTest {
                     }
                 }
             val lostAfterMs = lossWithin(live, LOSS_BOUND_MS + 2_000)
-            println("P141-ANDROID keepalive, one answer then ${replays.get()} replays: LinkLost after ${lostAfterMs}ms")
+            println("P158-ANDROID keepalive, one answer then ${replays.get()} replays: LinkLost after ${lostAfterMs}ms")
             replayer.cancel()
             assertNotNull(lostAfterMs, "replaying one valid PONG kept the session alive")
             live.peerSocket.close()
@@ -225,7 +225,7 @@ class KeepaliveLivenessTest {
                 }
             }
             val lost = lossWithin(live, ALIVE_FOR_MS + 4_000)
-            println("P141-ANDROID keepalive, every PING answered after ${DELAYED_ANSWER_MS}ms (${answered.get()} answers): lost=$lost")
+            println("P158-ANDROID keepalive, every PING answered after ${DELAYED_ANSWER_MS}ms (${answered.get()} answers): lost=$lost")
             assertNull(lost, "a slow-but-live link (round trip ${DELAYED_ANSWER_MS}ms < 6 s) lost its session")
             live.peerSocket.close()
             live.sut.shutdown()
@@ -262,7 +262,7 @@ class KeepaliveLivenessTest {
                 }
             }
             val lostAfterMs = lossWithin(live, LOSS_BOUND_MS)
-            println("P141-ANDROID keepalive, send path wedged after ${sent.get()} PINGs: LinkLost after ${lostAfterMs}ms")
+            println("P158-ANDROID keepalive, send path wedged after ${sent.get()} PINGs: LinkLost after ${lostAfterMs}ms")
             assertNotNull(lostAfterMs, "a stalled PING write wedged link-loss detection")
             assertEquals(LinkLossReason.NETWORK, live.losses().first().reason)
             live.peerSocket.close()

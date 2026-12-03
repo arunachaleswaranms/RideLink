@@ -37,7 +37,7 @@ final class StalledPeerTerminationTests: XCTestCase {
 
         let finished = await TerminationHarness.finishes(withinMs: Self.shutdownBoundMs) { await shutdown.value }
         let totalMs = TerminationHarness.msSince(started)
-        print("P141-IOS stalled relay send: released after \(releasedMs)ms, shutdown (BYE deadline + close) returned after \(totalMs)ms")
+        print("P158-IOS stalled relay send: released after \(releasedMs)ms, shutdown (BYE deadline + close) returned after \(totalMs)ms")
         XCTAssertTrue(finished, "shutdown did not return within \(Self.shutdownBoundMs) ms")
         let state = await sut.diagnostics.controlState
         XCTAssertEqual(state, .ended)
@@ -51,7 +51,7 @@ final class StalledPeerTerminationTests: XCTestCase {
         let sut = live.sut
         let shutdown = Task { await sut.shutdown() }
         let announced = await HostileHosts.eventually(boundMs: Int(Self.releaseBoundMs)) { !live.log.linkLosses.isEmpty }
-        print("P141-IOS End Session boundary after \(TerminationHarness.msSince(started))ms")
+        print("P158-IOS End Session boundary after \(TerminationHarness.msSince(started))ms")
         XCTAssertTrue(announced, "End Session announced no boundary for transfers and playback to retire on")
         XCTAssertEqual(live.log.linkLosses.first?.0, .userEnded, "a deliberate local end, never a blip to reconnect")
         XCTAssertEqual(live.log.linkLosses.first?.1, live.generation, "the boundary names the session it retired")

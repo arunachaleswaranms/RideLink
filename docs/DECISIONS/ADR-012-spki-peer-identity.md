@@ -725,7 +725,10 @@ which sentences no longer hold.
    then re-proves a trusted verdict once more atomically with `PeerTrusted` and activation
    (`TrustRevocationGate.admit`), failing closed. iOS decides it in one synchronous stretch of the
    `ControlSessionManager` actor, which `forgetTrustedPeer` is isolated to, with no suspension before
-   `activateAuthenticatedSession`.
+   `activateAuthenticatedSession`. On both platforms the slot decision and the registration that follows run
+   inside the `ListeningLifetime` fence (ADR-031 Amendment A1); on Android that fence is entered *inside*
+   `TrustRevocationGate.admit`, never the reverse, so the lock order is always admission gate, then lifetime,
+   then the reconnect and keepalive monitors.
 4. **A promotion ends the reconnect run; only an authentication refills its budget.** STATUS §4 problem 125
    made `promote` end any ladder in progress (`connectionPromoted()`), which also refilled the 120 s budget;
    SEC-002 (CLAUDE.md rule 30) refills it only when a session passes the trust gate, so that a slot taken by a
@@ -757,3 +760,6 @@ which sentences no longer hold.
   proves a non-refilling promotion ends the run, leaves the spent budget for `reset()`, and still ends a
   parked run.
 - `UiLabelsTest` / `UiPresentationTests`: `NOT_PERSISTED` is never worded as done and offers the retry.
+- `SessionCoordinatorDiscoveringTrustGateTest` (Android, main's ADR-019 Amendment A2): its fixture, which drives
+  `PairingSucceeded` by hand, now writes the pin itself, where PROTOCOL §4.5's exchange does, because the
+  coordinator's refresh is `touch`, which never creates a record. No assertion changed.

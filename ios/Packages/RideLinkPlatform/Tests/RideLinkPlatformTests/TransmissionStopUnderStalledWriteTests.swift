@@ -16,7 +16,7 @@ import XCTest
 /// Real TLS 1.3, the real relay, a trusted peer that completed `HELLO` and stopped reading, and the phone
 /// under test on the **real** monotonic clock — so an unfixed run shows where its keepalive ends the delay.
 /// The engine is a fake: what is measured is the outbound track's enabled flag, separately from the control
-/// message that announces it — not that the peer stops hearing anything. Timings print as `P147-IOS`.
+/// message that announces it — not that the peer stops hearing anything. Timings print as `P164-IOS`.
 final class TransmissionStopUnderStalledWriteTests: XCTestCase {
     private static let voiceId = "11111111111111111111111111111111"
     private static let gateBoundMs = 100
@@ -71,7 +71,7 @@ final class TransmissionStopUnderStalledWriteTests: XCTestCase {
         let silent = await msUntilSilent(rig, boundMs: Self.keepaliveScaleBoundMs)
         // From the instant the stop was offered to the first observation of a silent track.
         let total = silent.map { _ in TerminationHarness.msSince(started) }
-        print("P147-IOS \(label) behind a stalled write: track silent after \(total.map { "\($0)" } ?? "never") ms; consumer still parked: \(rig.transport.inFlightForMs() > 0)")
+        print("P164-IOS \(label) behind a stalled write: track silent after \(total.map { "\($0)" } ?? "never") ms; consumer still parked: \(rig.transport.inFlightForMs() > 0)")
         return total
     }
 

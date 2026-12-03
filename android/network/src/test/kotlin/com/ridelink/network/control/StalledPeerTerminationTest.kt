@@ -142,7 +142,7 @@ class StalledPeerTerminationTest {
                 val shutdownAfterMs = (System.nanoTime() - startedNs) / 1_000_000
                 assertTrue(live.sutSocket.isClosed, "the transport is closed when shutdown returns")
                 println(
-                    "P141-ANDROID stalled relay writer (after ${sends.get()} sends): released after ${releasedAfterMs}ms, " +
+                    "P158-ANDROID stalled relay writer (after ${sends.get()} sends): released after ${releasedAfterMs}ms, " +
                         "shutdown (BYE deadline + close) returned after ${shutdownAfterMs}ms",
                 )
                 assertEquals(ControlState.ENDED, live.sut.diagnostics.value.controlState)
@@ -165,7 +165,7 @@ class StalledPeerTerminationTest {
                 val lost = live.losses().single()
                 assertEquals(LinkLossReason.USER_ENDED, lost.reason, "a deliberate local end, never a blip to reconnect")
                 assertEquals(live.generation, lost.retiredAuthGeneration, "the boundary names the session it retired")
-                println("P141-ANDROID End Session boundary (transfer/playback retirement signal) after ${announcedAfterMs}ms")
+                println("P158-ANDROID End Session boundary (transfer/playback retirement signal) after ${announcedAfterMs}ms")
                 withTimeout(SHUTDOWN_BOUND_MS) { shutdown.await() }
                 runtimeJob.cancelAndJoin()
                 assertEquals(1, live.losses().size, "exactly one boundary for one ended session")

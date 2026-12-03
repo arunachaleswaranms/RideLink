@@ -86,6 +86,12 @@ below, which corrects an earlier draft of this rationale that claimed otherwise.
 | Inbound connection from a peer whose session already reached `CONNECTED` | `ERROR { code: "session_already_active", fatal: true }`, closed immediately. No HELLO processing, no state change, no effect on the live session |
 | Inbound connection while `RECONNECTING` | Ordinary reconnect attempt, subject to the rule. The survivor resumes the existing `session_id` |
 
+*Note (3 December 2026, integration): the loser still receives `BYE { reason: "duplicate_connection" }` first.
+What follows it differs by platform: iOS closes with TLS `close_notify`, then FIN; Android shuts the TCP send
+direction down and then closes, so it sends FIN without `close_notify` ([ADR-012 Amendment A6](ADR-012-spki-peer-identity.md),
+[ADR-007 Amendment A3](ADR-007-control-channel-over-tcp-tls.md)). Every reader treats either as a close, and
+the frame before it is length-prefixed, so the `BYE` is read whole either way. No wire change.*
+
 Closing a duplicate is **not** a fault and **not** a state transition (ARCHITECTURE §3 rule 6).
 `duplicate_connection` must not increment `reconnect_count`, must not raise a user-visible error,
 and must not be logged as an error. `BYE` already suppresses reconnect, so the loser does not

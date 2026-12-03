@@ -41,7 +41,7 @@ import kotlin.test.assertTrue
  * real promotion (real TLS 1.3, real identity keys, real monotonic clock) at one exact point
  * ([LifecycleProbe]) while End Session runs on another thread, then releases it. No sleeps decide an
  * ordering: the hold is a latch, and End Session's thread is observed either finished or blocked on the
- * lifetime's fence before the hold is released. Timings are printed with a `P150-ANDROID` prefix.
+ * lifetime's fence before the hold is released. Timings are printed with a `P167-ANDROID` prefix.
  */
 @Timeout(value = 180, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 class PromotionShutdownRaceTest {
@@ -155,7 +155,7 @@ class PromotionShutdownRaceTest {
     ): Long {
         val startedNs = System.nanoTime()
         withTimeout(SHUTDOWN_BOUND_MS) { sut.shutdown() }
-        return msSince(startedNs).also { println("P150-ANDROID $label: shutdown() complete after ${it}ms") }
+        return msSince(startedNs).also { println("P167-ANDROID $label: shutdown() complete after ${it}ms") }
     }
 
     /** The peer side's view: the SUT closed the connection (a courtesy `BYE`, if any, is read past). */
@@ -368,7 +368,7 @@ class PromotionShutdownRaceTest {
             assertEquals(ControlState.ENDED, sut.diagnostics.value.controlState, "a late activation may not rewrite ENDED")
             assertFalse(sut.keepalive.clockSyncRunning, "End Session stopped the clock loop the activation started")
             val totalMs = timedShutdown(sut, "End during activation, peer not reading")
-            println("P150-ANDROID End during activation: End Session returned after ${endReturnedUs}us (incl. hold release)")
+            println("P167-ANDROID End during activation: End Session returned after ${endReturnedUs}us (incl. hold release)")
             assertTrue(totalMs < SHUTDOWN_BOUND_MS)
             assertNothingSurvives(sut, "held inside activation")
             peerSocket.close()

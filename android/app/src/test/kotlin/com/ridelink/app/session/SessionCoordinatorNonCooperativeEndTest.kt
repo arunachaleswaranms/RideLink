@@ -148,7 +148,7 @@ class SessionCoordinatorNonCooperativeEndTest {
                         live.coordinator.state.first { it.status == SessionStatus.IDLE }
                     }?.let { msSince(startedNs) }
                 println(
-                    "P141-ANDROID SessionCoordinator End vs non-reading peer: authority retired on return=$authorityRetired, " +
+                    "P158-ANDROID SessionCoordinator End vs non-reading peer: authority retired on return=$authorityRetired, " +
                         "capture released after ${releasedMs}ms, transfer/playback boundary after ${boundaryMs}ms, " +
                         "IDLE (transport closed, everything joined) after ${idleMs}ms",
                 )

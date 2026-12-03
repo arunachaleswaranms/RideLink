@@ -49,7 +49,7 @@ final class KeepaliveLivenessTests: XCTestCase {
         let live = try await TerminationHarness.connect()
         let read = reader(live)
         let lostMs = await lossWithin(live, boundMs: Self.lossBoundMs)
-        print("P141-IOS keepalive, never answered: linkLost after \(String(describing: lostMs))ms")
+        print("P158-IOS keepalive, never answered: linkLost after \(String(describing: lostMs))ms")
         XCTAssertNotNil(lostMs, "a peer that never answers PING must lose its session")
         XCTAssertEqual(live.log.linkLosses.first?.0, .network)
         live.peerSocket.close()
@@ -74,7 +74,7 @@ final class KeepaliveLivenessTests: XCTestCase {
             }
         }
         let lostMs = await lossWithin(live, boundMs: Self.lossBoundMs)
-        print("P141-IOS keepalive, unsolicited PONGs (\(sent.value) sent): linkLost after \(String(describing: lostMs))ms")
+        print("P158-IOS keepalive, unsolicited PONGs (\(sent.value) sent): linkLost after \(String(describing: lostMs))ms")
         sender.cancel()
         XCTAssertNotNil(lostMs, "unsolicited PONGs kept a peer that never answers PING alive for \(Self.lossBoundMs) ms")
         live.peerSocket.close()
@@ -101,7 +101,7 @@ final class KeepaliveLivenessTests: XCTestCase {
             }
         }
         let lostMs = await lossWithin(live, boundMs: Self.lossBoundMs + 2_000)
-        print("P141-IOS keepalive, one answer then \(replays.value) replays: linkLost after \(String(describing: lostMs))ms")
+        print("P158-IOS keepalive, one answer then \(replays.value) replays: linkLost after \(String(describing: lostMs))ms")
         replayer.cancel()
         XCTAssertNotNil(lostMs, "replaying one valid PONG kept the session alive")
         live.peerSocket.close()
@@ -136,7 +136,7 @@ final class KeepaliveLivenessTests: XCTestCase {
             }
         }
         let lost = await HostileHosts.eventually(boundMs: Self.aliveForMs + 4_000) { !live.log.linkLosses.isEmpty }
-        print("P141-IOS keepalive, every PING answered after 4000ms (\(answered.value) answers): lost=\(lost)")
+        print("P158-IOS keepalive, every PING answered after 4000ms (\(answered.value) answers): lost=\(lost)")
         XCTAssertFalse(lost, "a slow-but-live link (round trip 4 s < 6 s) lost its session")
         live.peerSocket.close()
         read.cancel()

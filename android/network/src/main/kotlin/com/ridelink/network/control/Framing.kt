@@ -288,12 +288,16 @@ class ControlSocket internal constructor(
     /**
      * [close] for a connection being retired while one of its writes may be stalled in the kernel
      * (STATUS §4 problem 137). A blocking socket write ignores coroutine cancellation, and
-     * Conscrypt's `close()` first drains a TLS `close_notify` through the same socket write lock, so
-     * a plain [close] waits for the stalled writer — measured by `BlockingWriteSemanticsTest`.
+     * Conscrypt's TLS `close()` first drains a `close_notify` through the same socket write lock, so
+     * a TLS close alone waits for the stalled writer — measured by `BlockingWriteSemanticsTest`.
      * Shutting down the TCP send direction first needs no write lock: the stalled write fails at
      * once, and the `close()` that follows no longer waits. The peer, if it is still there, sees a
      * TLS stream end without `close_notify`, which both platforms' read loops already treat as a
      * closed connection; every frame is length-prefixed, so no partial frame passes for a whole one.
+     *
+     * Since the security remediation was integrated with problem 137 (ADR-007 Amendment A3's integration
+     * note), [close] itself shuts the send direction down first on every ending (ADR-012 Amendment A6),
+     * so this is now equivalent to [close]. It is kept as the network-loss entry point problem 137 names.
      */
     fun abort() {
         runCatching { socket.shutdownOutput() }

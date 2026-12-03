@@ -12,7 +12,7 @@ completes `HELLO` and then stops reading; session traffic (`VOICE_STATE` through
 sent until one write has not returned for 0.7–1 s, i.e. both directions' buffers are full and the write is
 parked in the kernel. "Cooperative" is a real second `ControlSessionManager` that reads. Timings are taken
 from the instant End Session is invoked, with a monotonic clock, by the tests named below; each line is the
-test's own printed output (prefix `P141-ANDROID` / `P141-IOS`). "Before" is the same test run against a
+test's own printed output (prefix `P158-ANDROID` / `P158-IOS`; printed as `P141-…` when these measurements were taken, before the integration renumbering of 4 December 2026). "Before" is the same test run against a
 scratch copy of the working tree taken before any change.
 
 ## Results — final tree

@@ -53,7 +53,7 @@ import kotlin.test.assertTrue
  * [StalledPeerTerminationTest] and [KeepaliveLivenessTest] are the regressions that also run against the
  * pre-fix sources; this file pins the shape of the fix itself — [ControlSessionManager.beginShutdown]'s
  * synchronous retirement and what it guarantees — over real TLS 1.3 with real identity keys and a real
- * monotonic clock. Timings are printed with a `P141-ANDROID` prefix for STATUS §4 problem 158's table.
+ * monotonic clock. Timings are printed with a `P158-ANDROID` prefix for STATUS §4 problem 158's table.
  */
 @Timeout(value = 180, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 class AuthoritativeSessionTerminationTest {
@@ -164,7 +164,7 @@ class AuthoritativeSessionTerminationTest {
                 withTimeout(SHUTDOWN_BOUND_MS) { live.sut.shutdown() }
                 val totalMs = msSince(startedNs)
                 println(
-                    "P141-ANDROID non-cooperative End: authority retired in ${retiredUs}us, parked write released after " +
+                    "P158-ANDROID non-cooperative End: authority retired in ${retiredUs}us, parked write released after " +
                         "${writerReleasedMs}ms, transport closed after ${closedMs}ms, shutdown complete after ${totalMs}ms",
                 )
                 assertTrue(closedMs < SHUTDOWN_BOUND_MS, "closed after ${closedMs}ms")
@@ -223,7 +223,7 @@ class AuthoritativeSessionTerminationTest {
                 assertFalse(live.sutSocket.isClosed, "released while the courtesy BYE was still inside its deadline")
                 assertTrue(live.sut.voice.droppedRetiredGenerationOutbound > 0, "the closing VOICE_STATE was refused, not written")
                 withTimeout(RELEASE_BOUND_MS) { controller.shutdown() }
-                println("P141-ANDROID non-cooperative End: capture released ${releasedMs}ms after End (BYE deadline 1000ms)")
+                println("P158-ANDROID non-cooperative End: capture released ${releasedMs}ms after End (BYE deadline 1000ms)")
                 writer.cancelAndJoin()
                 live.sut.shutdown()
             } finally {
@@ -261,7 +261,7 @@ class AuthoritativeSessionTerminationTest {
                 outcomes.merge(losses.single().reason, 1, Int::plus)
                 live.peerSocket.close()
             }
-            println("P141-ANDROID End vs transport failure, $RACE_ROUNDS rounds: boundary owner $outcomes")
+            println("P158-ANDROID End vs transport failure, $RACE_ROUNDS rounds: boundary owner $outcomes")
 
             // The other ordering, made deterministic: the transport fails and is announced first; End then
             // finds nothing left to retire and announces nothing.
@@ -368,7 +368,7 @@ class AuthoritativeSessionTerminationTest {
             val connects = synchronized(events) { events.count { it is ControlEvent.Connected } }
             assertEquals(1, connects, "the ladder must not reconnect a session the user ended")
             assertNull(sut.liveAuthenticatedGeneration)
-            println("P141-ANDROID End during reconnect: retired in ${endedUs}us; no reconnect within ${LADDER_SETTLE_MS}ms")
+            println("P158-ANDROID End during reconnect: retired in ${endedUs}us; no reconnect within ${LADDER_SETTLE_MS}ms")
             sut.shutdown()
             other.shutdown()
         }
@@ -400,7 +400,7 @@ class AuthoritativeSessionTerminationTest {
             sut.shutdown()
             val totalMs = msSince(startedNs)
             println(
-                "P141-ANDROID cooperative End: authority retired in ${retiredUs}us, peer had the BYE after ${peerToldMs}ms, " +
+                "P158-ANDROID cooperative End: authority retired in ${retiredUs}us, peer had the BYE after ${peerToldMs}ms, " +
                     "shutdown complete after ${totalMs}ms",
             )
             assertTrue(totalMs < COOPERATIVE_BOUND_MS, "a reading peer must not cost the BYE deadline: ${totalMs}ms")
@@ -435,7 +435,7 @@ class AuthoritativeSessionTerminationTest {
             live.sut.beginShutdown()
             assertFalse(tokens.isAuthorizable(transferId, liveGeneration()), "dead the moment authority is retired")
             assertFalse(tokens.validateAndConsume(transferId, token, liveGeneration()), "and refused if presented")
-            println("P141-ANDROID transfer authorisation invalid ${(System.nanoTime() - startedNs) / 1_000}us after End")
+            println("P158-ANDROID transfer authorisation invalid ${(System.nanoTime() - startedNs) / 1_000}us after End")
             live.sut.shutdown()
             live.peerSocket.close()
         }

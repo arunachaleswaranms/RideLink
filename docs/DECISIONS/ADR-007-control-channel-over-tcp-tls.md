@@ -136,6 +136,14 @@ the same connection is stalled. Three rules, each needed:
    other ending is unchanged and still graceful: a duplicate-connection loser still gets `BYE`, then
    `close_notify`, then FIN (PROTOCOL §4.2), and a `BYE` or user end still closes normally.
 
+   *Integration note (3 December 2026, `security/integration-main`): on Android, rule 3's "every other
+   ending is unchanged and still graceful" no longer holds. The security remediation, developed in parallel,
+   made `ControlSocket.close()` itself shut the TCP send direction down first, on every ending, so that
+   revocation and End Session never wait on a peer that stopped reading (ADR-012 Amendment A6, ADR-031).
+   Android therefore sends no `close_notify` on any ending, and `abort()` is now equivalent to `close()`; it
+   is kept as the network-loss entry point this amendment names. iOS is unchanged and still closes
+   gracefully. Rules 1 and 2 stand, merged with Amendment A5 as that amendment's integration note says.*
+
 **Why.** A peer that goes silent mid-write — a `MANIFEST_PAGE` of up to 256 KiB when the Wi-Fi
 drops — leaves one write blocked in the kernel. Measured on a real Conscrypt TLS 1.3 socket
 (STATUS §4 problem 137, `BlockingWriteSemanticsTest`):
@@ -187,3 +195,13 @@ liveness, so a stalled transport wedged the judgement. Now, by
 `protocol/vectors/keepalive/`); and one keepalive `PING` is in flight at a time, outside the loop that
 judges. No wire change — the correlation uses the `t1` §6 already asks the responder to echo — and every
 RideLink build already echoes it, so mixed builds interoperate.
+
+*Integration note (3 December 2026, `security/integration-main`): this amendment and Amendment A3 were written
+in parallel, and both hold on the integrated tree. Android's `ControlKeepalive` keeps this amendment's
+`PingLedger` correlation and its single `PING` in flight, and takes Amendment A3's whole-round-trip timeout
+from `PingWaiters`: the `PING` is issued and its waiter registered in one step under the ledger's lock
+(`PingWaiters.register`), then the write and the wait run under one timeout (`awaitRegistered`), so a `PONG`
+that arrives before the wait begins is not lost. A `PONG` whose write fails still retires its own connection
+on Android (STATUS §4 problem 123). On iOS it no longer does: answering a `PING` that arrives just before a
+peer's `BYE` and close fails, and retiring the connection there pre-empted the buffered `BYE`, so the iOS read
+loop now decides (STATUS §4 problem 171).*

@@ -24,6 +24,45 @@ further down (end the session first, then forget on both phones), plus one check
 has stopped reading — remains proven at the control plane by `NonCooperativeRevocationTest` /
 `NonCooperativeRevocationTests` (real TLS), and its End Session half is Phase 4A's manual step 2, which stands.
 
+### Integration: mechanisms merged from both lines, and what verification found (3–4 December 2026)
+
+Where `main` and the security line changed the same mechanism, both rule sets are kept. These are the
+regressions that pin each merge on `security/integration-main`; all pass there in the full suites (STATUS top
+entry). Nothing was removed, weakened or given a longer timeout.
+
+| Test | Platform / layer | What it proves on the integrated tree |
+|---|---|---|
+| `NonCooperativeRevocationTests` (unchanged) | `RideLinkPlatform`, real TLS 1.3 | **STATUS 171.** A peer that writes its clock-burst `PING`s, `BYE` and then closes is seen to end deliberately even when this phone's `PONG` to one of those `PING`s fails: the failure is counted and the read loop reaches the `BYE`. Before the fix (integrated tree, CPU load): 1 failure in 10 runs, and one in a full suite; instrumented, only the failing run had a `PONG` write failure (POSIX 57). After: 40 of 40 loaded runs. Security tip `9c6a564`: 0 of 42 |
+| `NonCooperativeRevocationTest`, `PongWriteFailureTest` (unchanged) | `:network`, real TLS 1.3 | Android keeps problem 123's retirement of a failed `PONG` write; the revocation case passed 12 of 12 loaded runs on the integrated tree |
+| `KeepaliveLivenessTest[s]`, `PingLedgerVectorTest[s]`, `WriteStallLivenessTest`, `PingWaitersTest` (unchanged) | `:network` / `RideLinkPlatform` | The merged Android keepalive (ADR-007 A3's integration note): earned liveness and one `PING` in flight (A5) together with a timeout over the whole round trip (A3); the waiter is registered with the issue, so an early `PONG` is not lost |
+| `PromotionShutdownRaceTest[s]` (10 each, unchanged) | `:network` / `RideLinkPlatform`, real TLS 1.3 | ADR-031 A1's fence on main's synchronous `ReconnectController` (problem 125): the ladder starts inside the fence on both platforms, so the security line's iOS `start(admit:)` was not carried over. Android case (a) is intermittent under load — STATUS 172, a test-collector race, OPEN |
+| `SessionGateVectorTest[s]` (130 rows) | `:network` / `RideLinkPlatform` | `vectors/session-gate/` carries both main's ADR-019 A2 `DISCOVERING` rows and the security line's ADR-019 A3 `UnsolicitedHandshakeRefused` rows; regenerated from the merged generator |
+| `BlockingWriteSemanticsTest` (main; records, never asserts) | `:network`, JVM | Its "close first" rows record that the stalled writer had not completed when the test's own blocking wait ended. That is a property of the test's wait: a throwaway probe (not committed) showed the integrated, abortive `close()` releasing a stalled writer within 10 ms on accepted and dialled sockets, with and without a prior cancel |
+
+**MANUAL REQUIRED (STATUS 171; iPhone — DEFERRED, HARDWARE NOT AVAILABLE).** With an iPhone and a second
+phone connected and the clock burst running, End Session on the other phone. Expect the iPhone to show the
+session ended by the peer and to start **no** reconnect ladder, in each of 10 attempts. The Android half of the
+same ordering (problem 123's retirement kept) is an observation, not a pass/fail: on the OnePlus against a
+second Android phone, record whether any of 10 peer End Sessions is reported as a link loss.
+
+### Consolidated physical order for the integrated build
+
+Nothing on the integrated branch has run on a phone. When it is installed (`tools/sideload/android.sh`, with
+its provenance record), run in this order, recording each in `docs/test-results/`:
+
+1. **Baseline on two Android phones** (OnePlus Nord 5 + a second Android phone): first pairing (problem 122's
+   Keystore handshake, `DIGEST_NONE`), trusted reconnect, problem 124 (pairing on the peer's dial), problem 125
+   (the ladder ends at an inbound promotion), problem 123 (no crash on link drops), problem 129 (End intercom).
+2. **Forget** (ADR-012 A10): with a session connected, *Forget* is disabled and says why; then the problem 126
+   procedure (end the session, forget on both phones, re-pair with six digits); Phase 3C manual 3–4.
+3. **Admission and pairing policy**: Phase 3B manual steps; SEC-002…SEC-005's Android rows.
+4. **Termination and transmission**: Phase 4A manual 2, Phase 5B.1 manual, problem 164 manual 1, Phase 5B.3
+   manual 1–3, pairing-completion manual 1, and the STATUS 171 Android observation above.
+5. **Metadata and media controls**: Phase 5B.2 items 1–9 (helmet rows when a helmet unit is available).
+6. **SEC-013**: its matrix, rows 1–4. Nothing is restricted until an ADR decides it.
+7. **iPhone rows** — SEC-006, Phase 4B, STATUS 171's iPhone check, SEC-013 row 5 and every pair row: DEFERRED —
+   HARDWARE NOT AVAILABLE.
+
 ## SEC-013 — network-path exposure: physical validation required (STATUS problem 170; OPEN)
 
 > Control and bulk-transfer listeners bind to wildcard network interfaces on Android and iOS. Outbound connections are also not restricted to the intended local-network path. Cellular, VPN or other unintended interface reachability remains unverified. The finding requires controlled physical-device validation of cellular IPv6 reachability, Wi-Fi, Android hotspot and iOS Personal Hotspot behavior before deciding whether to restrict network paths. Do not implement network-interface restrictions in this batch.

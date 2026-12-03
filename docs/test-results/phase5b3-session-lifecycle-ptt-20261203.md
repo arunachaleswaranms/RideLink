@@ -13,8 +13,8 @@ promotion is held at a named `LifecycleProbe` point — a thread hold for a sync
 continuation where the production code already suspends — and End Session (`beginShutdown()` /
 `retireAuthority()`, then `beginShutdown()`) runs against it; on Android the test waits until End Session has
 either returned or is blocked on the lifetime's fence (read from the thread's lock info), so the ordering is
-forced rather than hoped for. Timings are monotonic and printed by the tests (prefix `P150-ANDROID` /
-`P150-IOS`). "Before" is the same tests run against the unmodified sources.
+forced rather than hoped for. Timings are monotonic and printed by the tests (prefix `P167-ANDROID` /
+`P167-IOS`; printed as `P150-…` when these measurements were taken, before the integration renumbering of 4 December 2026). "Before" is the same tests run against the unmodified sources.
 
 ## Problem 167 — results
 

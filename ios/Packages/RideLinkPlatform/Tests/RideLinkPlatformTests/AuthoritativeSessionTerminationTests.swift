@@ -36,7 +36,7 @@ final class AuthoritativeSessionTerminationTests: XCTestCase {
         let finished = await TerminationHarness.finishes(withinMs: Self.shutdownBoundMs) { await sut.shutdown() }
         let totalMs = TerminationHarness.msSince(started)
         XCTAssertTrue(finished)
-        print("P141-IOS non-cooperative End: authority retired in \(retiredUs)us, parked send released after \(releasedMs)ms, shutdown (BYE deadline + close) complete after \(totalMs)ms")
+        print("P158-IOS non-cooperative End: authority retired in \(retiredUs)us, parked send released after \(releasedMs)ms, shutdown (BYE deadline + close) complete after \(totalMs)ms")
         XCTAssertEqual(live.log.linkLosses.count, 1, "exactly one boundary")
         XCTAssertEqual(live.log.linkLosses.first?.0, .userEnded)
         XCTAssertEqual(live.log.linkLosses.first?.1, live.generation)
@@ -95,7 +95,7 @@ final class AuthoritativeSessionTerminationTests: XCTestCase {
         XCTAssertFalse(transport.closedStateResults.contains(true), "a closing VOICE_STATE was written after End")
         let stopped = await TerminationHarness.finishes(withinMs: Self.releaseBoundMs) { await controller.shutdown() }
         XCTAssertTrue(stopped, "the voice controller's shutdown waited on the peer")
-        print("P141-IOS non-cooperative End: capture released \(releasedMs)ms after End (BYE deadline 1000ms)")
+        print("P158-IOS non-cooperative End: capture released \(releasedMs)ms after End (BYE deadline 1000ms)")
         _ = await TerminationHarness.finishes(withinMs: Self.shutdownBoundMs) { await shutdown.value }
         writer.cancel()
         live.peerSocket.close()
@@ -116,7 +116,7 @@ final class AuthoritativeSessionTerminationTests: XCTestCase {
             XCTAssertEqual(live.log.connects, 1, "round \(round): nothing reconnected after the original session")
             owners["\(live.log.linkLosses.first.map { "\($0.0)" } ?? "none")", default: 0] += 1
         }
-        print("P141-IOS End vs transport failure, 8 rounds: boundary owner \(owners)")
+        print("P158-IOS End vs transport failure, 8 rounds: boundary owner \(owners)")
 
         // The other ordering, deterministic: the transport fails and is announced first; End then finds
         // nothing to retire and announces nothing.
@@ -197,7 +197,7 @@ final class AuthoritativeSessionTerminationTests: XCTestCase {
         let toldMs = TerminationHarness.msSince(started)
         XCTAssertTrue(told)
         XCTAssertEqual(peerLog.linkLosses.first?.0, .bye, "the cooperative peer ended on the BYE, not on a bare close")
-        print("P141-IOS cooperative End: authority retired in \(retiredUs)us, shutdown complete after \(totalMs)ms, peer had the BYE by \(toldMs)ms")
+        print("P158-IOS cooperative End: authority retired in \(retiredUs)us, shutdown complete after \(totalMs)ms, peer had the BYE by \(toldMs)ms")
         XCTAssertLessThan(totalMs, 900, "a reading peer must not cost the BYE deadline")
 
         let again = try await sut.startListening(local: sutPeer.local)
@@ -223,7 +223,7 @@ final class AuthoritativeSessionTerminationTests: XCTestCase {
         sut.retireAuthority()
         let afterwards = await tokens.isAuthorizable(transferId: transferId, currentGeneration: liveGeneration())
         let consumed = await tokens.validateAndConsume(transferId: transferId, presentedToken: token, currentGeneration: liveGeneration())
-        print("P141-IOS transfer authorisation invalid \((TerminationHarness.nowNs() - started) / 1_000)us after End")
+        print("P158-IOS transfer authorisation invalid \((TerminationHarness.nowNs() - started) / 1_000)us after End")
         XCTAssertFalse(afterwards, "dead the moment authority is retired")
         XCTAssertFalse(consumed, "and refused if presented")
         let unchanged = await sut.currentAuthGeneration

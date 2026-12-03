@@ -12,7 +12,7 @@ import XCTest
 /// `beginReconnect` already have (a suspension seam stands in for them while End Session runs on the actor). No
 /// sleep decides an ordering: holds are semaphores and continuations, and End Session's thread is observed
 /// either returned or waiting on the lifetime's fence before a hold is released. Real TLS 1.3, real identity
-/// keys, real monotonic clock. Timings are printed with a `P150-IOS` prefix.
+/// keys, real monotonic clock. Timings are printed with a `P167-IOS` prefix.
 final class PromotionShutdownRaceTests: XCTestCase {
     private static let shutdownBoundMs: UInt64 = 3_000
     private static let settleNs: UInt64 = 300_000_000
@@ -232,7 +232,7 @@ final class PromotionShutdownRaceTests: XCTestCase {
         let finished = await TerminationHarness.finishes(withinMs: Self.shutdownBoundMs) { await sut.shutdown() }
         let ms = TerminationHarness.msSince(started)
         XCTAssertTrue(finished, "\(label): shutdown() did not return within \(Self.shutdownBoundMs)ms")
-        print("P150-IOS \(label): shutdown() complete after \(ms)ms")
+        print("P167-IOS \(label): shutdown() complete after \(ms)ms")
         return ms
     }
 
@@ -368,7 +368,7 @@ final class PromotionShutdownRaceTests: XCTestCase {
 
         XCTAssertEqual(rig.log.afterRetirement, [], ".connected may never follow the retirement of its authority")
         let totalMs = await timedShutdown(rig.sut, "retirement during activation, peer not reading")
-        print("P150-IOS retirement during activation: retireAuthority() returned after \(retireUs)us (incl. hold release)")
+        print("P167-IOS retirement during activation: retireAuthority() returned after \(retireUs)us (incl. hold release)")
         XCTAssertEqual(rig.log.linkLosses.count, 1, "one boundary")
         XCTAssertEqual(rig.log.linkLosses.first?.0, .userEnded)
         XCTAssertEqual(rig.log.linkLosses.first?.1, rig.log.connectedGenerations.first)

@@ -56,7 +56,7 @@ import kotlin.test.assertTrue
  * Every case here is real TLS 1.3, the real relay and a trusted peer that completed `HELLO` and stopped
  * reading. The engine is a fake, so what is measured is **the outbound track's enabled flag** (the gate
  * ADR-021 defines as "may audio leave"), separately from the control message that announces it — not that
- * the peer stops hearing anything (no media path exists in this test). Timings print as `P147-ANDROID`.
+ * the peer stops hearing anything (no media path exists in this test). Timings print as `P164-ANDROID`.
  */
 @Timeout(value = 120, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 class TransmissionStopUnderStalledWriteTest {
@@ -172,7 +172,7 @@ class TransmissionStopUnderStalledWriteTest {
         val silentOnReturn = rig.engine.muted == true
         val silencedMs = msUntil(KEEPALIVE_SCALE_BOUND_MS) { rig.engine.muted == true }
         println(
-            "P147-ANDROID $label behind a stalled write: call returned in ${returnedUs}us, track silent on return: " +
+            "P164-ANDROID $label behind a stalled write: call returned in ${returnedUs}us, track silent on return: " +
                 "$silentOnReturn, silent after ${silencedMs ?: "never"} ms; consumer still parked: ${rig.transport.inFlightForMs() > 0}",
         )
         assertTrue(silentOnReturn, "$label: the outbound track was still enabled when the call returned")
