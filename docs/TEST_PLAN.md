@@ -24,6 +24,35 @@ further down (end the session first, then forget on both phones), plus one check
 has stopped reading — remains proven at the control plane by `NonCooperativeRevocationTest` /
 `NonCooperativeRevocationTests` (real TLS), and its End Session half is Phase 4A's manual step 2, which stands.
 
+## SEC-013 — network-path exposure: physical validation required (STATUS problem 170; OPEN)
+
+> Control and bulk-transfer listeners bind to wildcard network interfaces on Android and iOS. Outbound connections are also not restricted to the intended local-network path. Cellular, VPN or other unintended interface reachability remains unverified. The finding requires controlled physical-device validation of cellular IPv6 reachability, Wi-Fi, Android hotspot and iOS Personal Hotspot behavior before deciding whether to restrict network paths. Do not implement network-interface restrictions in this batch.
+
+Nothing is to be restricted until this matrix has been run and a decision is recorded in an ADR. Software
+cannot answer it: which interfaces carry RideLink's listeners and dials depends on the carrier, the phone's
+routing, any VPN, and each hotspot implementation.
+
+**Privacy for the record:** never write a phone's public or carrier address, a network name, or a location into
+the repository. Record addresses as their scope and first hextet only (e.g. "global `2409:…`", "link-local").
+
+**MANUAL REQUIRED — record results in `docs/test-results/sec013-network-paths-<date>.md`.** None has been run.
+
+For every row, record: the phone's addresses per interface (Android: `adb shell ip -br addr`), the control and
+bulk listener ports (diagnostics export), the route the phone uses to reach the peer (Android: `adb shell ip
+route get <peer-address>`), and the result of each probe below — TCP connect only, then stop: never complete a
+TLS handshake or a pairing from a probe host.
+
+| # | Path | Set-up | Probe | Records |
+|---|---|---|---|---|
+| 1 | **Cellular IPv6** | OnePlus on mobile data with Wi-Fi **off**, RideLink discovering; a probe host with IPv6 on a *different* network | from the probe host, a TCP connect to the phone's global cellular IPv6 address on the control port and on a live bulk port | whether the connect succeeds, is refused or times out; repeat with Wi-Fi **on** (both interfaces up) |
+| 2 | **Wi-Fi (shared AP)** | both phones on one AP — the intended path | a third device on the same AP connects to the listener; the phones pair and transfer | that the intended path works; which interface the dial used |
+| 3 | **Wi-Fi + VPN** | as 2, with a VPN app active on the OnePlus | as 2, plus the route to the peer | whether discovery, the listener and the outbound dial use the Wi-Fi interface or the VPN's |
+| 4 | **Android hotspot** | the OnePlus hosts a hotspot; the other phone joins it; mobile data stays on | as 2 from a third device on the hotspot; and probe 1 against the hotspot host's cellular address | whether the session uses the hotspot interface only, and whether the cellular address is reachable meanwhile |
+| 5 | **iOS Personal Hotspot** | the iPhone hosts; the OnePlus joins | as 4 | **DEFERRED — HARDWARE NOT AVAILABLE** |
+
+**Decision input, not a pass/fail:** each row's result feeds the ADR that decides whether to restrict listeners
+or dials to the intended local-network path. Until then SEC-013 stays OPEN.
+
 ## Pairing-completion ownership — STATUS problem 169, ADR-031 Amendment A2 (3 December 2026)
 
 A pairing completion settles only its own exchange, connection, pending activation and listening lifetime.

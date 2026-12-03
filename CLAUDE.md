@@ -25,6 +25,7 @@ Read these before changing anything. They are authoritative; this file is a summ
 | State now / exact next task | `docs/STATUS.md` |
 | Why this way? | `docs/DECISIONS/` (ADR-001…031) |
 | What was actually measured? | `docs/test-results/` — including the Phase 1b security spike |
+| Which security findings exist, and where does each stand? | `docs/SECURITY_REGISTER.md` — SEC-001…SEC-013, an index into STATUS §4 and the ADRs |
 | What did the hardware do? | `docs/PHASE0_RESULTS.md` (awaiting user input) |
 
 `docs/RideLink_Requirements_and_Implementation_Plan.docx` is **read-only input**. Never modify it.
