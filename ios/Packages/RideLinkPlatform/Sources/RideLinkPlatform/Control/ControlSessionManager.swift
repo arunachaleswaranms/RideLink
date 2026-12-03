@@ -272,6 +272,8 @@ public actor ControlSessionManager {
     /// its own binding to a connection. Counted rather than merely dropped, for the reason
     /// `droppedPreAuthentication` gives.
     private(set) var retiredConnectionFrames = 0
+    /// `PONG`s whose write failed (STATUS §4 problem 171). A count, never a verdict: the read loop decides.
+    private(set) var pongWriteFailures = 0
 
     /// The record above, for this package's own unit tests — the same standing `writeRawFrame` has,
     /// and for the same reason: ADR-024 Amendment A7's regression has to ask **production** what a
@@ -1672,15 +1674,23 @@ public actor ControlSessionManager {
             guard let t1 = payload["t1_mono_us"]?.int64Value else { return }
             let t2 = monotonicNowUs()
             let t3 = monotonicNowUs()
-            // A `PONG` that cannot be written retires its connection (STATUS §4 problem 123), the
-            // Android rule mirrored. Swallowing the error left the failure to the next read, which a
-            // write failure does not guarantee. `endConnection` acts only on the still-active socket,
-            // so a stale failure cannot end a successor and a repeat is a no-op; `endedDeliberately`
-            // is the read loop's own guard, set by `shutdown` before it closes anything.
+            // A `PONG` that cannot be written is counted, and its connection is ended by the read loop
+            // that is answering it — not here (STATUS §4 problem 171, which narrows problem 123's
+            // iOS mirror). This handler runs *inside* that read loop, so a frame already received
+            // behind the `PING` is read only after it returns. A peer that ends the session writes its
+            // clock-burst `PING`s, then `BYE`, then closes without waiting (ADR-012 Amendment A6,
+            // ADR-031): answering one of those `PING`s fails (`ENOTCONN`), and retiring the connection
+            // here as `.network` pre-empted the `BYE` already waiting to be read, so a deliberate end
+            // became a reconnect. On this platform the read cannot outlive the failed write — problem
+            // 123 records that every way to fail an `NWConnection` send also ends its receive — so
+            // the next read returns the `BYE` or fails, and the read loop ends the connection with the
+            // reason it actually has. Android keeps problem 123's retirement, because a Conscrypt write
+            // can fail while its reads stall. And if a read ever did stall here, the keepalive's 6 s
+            // verdict still ends it.
             do {
                 try await socket.writeFrame(ControlMessages.pong(localPeerId: localPeerId, sessionId: sessionId, seq: seqCounter.nextSeq(), sentAtMonoUs: monotonicNowUs(), t1MonoUs: t1, t2MonoUs: t2, t3MonoUs: t3))
             } catch {
-                if !endedDeliberately { await endConnection(socket, reason: .network) }
+                pongWriteFailures += 1
             }
         case "PONG":
             guard
