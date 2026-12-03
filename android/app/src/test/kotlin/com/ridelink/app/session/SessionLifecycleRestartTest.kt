@@ -594,8 +594,6 @@ class SessionLifecycleRestartTest {
                             LocalHandshakeIdentity(
                                 displayName = "test-device",
                                 platform = "android",
-                                osVersion = "test",
-                                appVersion = "test",
                                 connTiebreak = ConnTiebreak("1".repeat(32)),
                                 identitySpkiSha256 = SpkiHash("sha256:" + "ab".repeat(32)),
                             ),

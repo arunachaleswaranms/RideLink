@@ -70,7 +70,6 @@ import kotlinx.coroutines.launch
 import java.io.File
 import java.util.UUID
 
-private const val APP_VERSION = "0.1.0"
 private const val VOICE_TRACK_ID = "ridelink-voice"
 private const val NANOS_PER_MICRO = 1_000L
 private const val MILLIS_PER_SECOND = 1_000L
@@ -136,8 +135,6 @@ class AppContainer(
         LocalHandshakeIdentity(
             displayName = "${Build.MANUFACTURER} ${Build.MODEL}",
             platform = "android",
-            osVersion = Build.VERSION.RELEASE ?: "unknown",
-            appVersion = APP_VERSION,
             connTiebreak = ConnTiebreakGenerator.generate(),
             identitySpkiSha256 = deviceIdentity.identitySpkiSha256,
         )

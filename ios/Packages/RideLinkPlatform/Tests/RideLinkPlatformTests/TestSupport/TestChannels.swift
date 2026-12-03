@@ -83,8 +83,6 @@ struct TestPeer {
         LocalHandshakeIdentity(
             displayName: displayName,
             platform: "ios",
-            osVersion: "test",
-            appVersion: "test",
             connTiebreak: ConnTiebreakGenerator.generate(),
             identitySpkiSha256: identity.identitySpkiSha256
         )

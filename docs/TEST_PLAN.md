@@ -24,6 +24,92 @@ further down (end the session first, then forget on both phones), plus one check
 has stopped reading — remains proven at the control plane by `NonCooperativeRevocationTest` /
 `NonCooperativeRevocationTests` (real TLS), and its End Session half is Phase 4A's manual step 2, which stands.
 
+## Phase 5B.2 metadata privacy and secure playback controls — SEC-008 and SEC-010, STATUS problems 165 and 166 (2 December 2026)
+
+### SEC-008 — `HELLO` carries no device metadata (ADR-012 Amendment A9, PROTOCOL §4.1, problem 165)
+
+`protocol/vectors/hello/` is a generated set (`tools/generate_hello_vectors.py`, an independent
+transcription): 2 outgoing rows (fixed inputs → the exact payload) and 22 incoming rows (current and v1
+`HELLO`s with and without the removed fields, unknown fields, missing/invalid required fields, pin
+decisions → the acceptor's verdict). Android class / iOS class. The last column is what the same tests
+reported against the pre-fix sources.
+
+| Area | Test | Proves | Detected the defect |
+|---|---|---|---|
+| Builder | `HelloShapeVectorTest` / `HelloShapeVectorTests` — the builder case | for each outgoing row the `HELLO` builder's payload is exactly the vector's five fields | pre-fix: red on both (nine fields: `display_name`, `platform`, `os_version`, `app_version` too) |
+| Production initiator | — the initiator case | the real `performAsInitiator` over a loopback socket writes a `HELLO` whose key set is exactly `fields.hello_payload`, carrying none of `fields.removed_from_hello` and no device name anywhere in the frame, with `session_id_proposal` equal to the envelope's | pre-fix: red on both |
+| Incoming, current and legacy | — the incoming case (22 rows) | the real `performAsAcceptor` gives every row the vector's verdict — `HELLO_ACK` payload, success fields and pin decision, or the refusal's error code, or a close — whether or not the metadata is present | pre-fix: green on both (the compatibility half: the change is outgoing only) |
+| The confirmed name still arrives | `PairingSessionIntegrationTest` / `PairingSessionIntegrationTests` (+1 assertion each) | after both users confirm, the acceptor's trusted-peer record carries the initiator's name, which now travels only in `PAIR_REQUEST`. The initiator, which PROTOCOL §4.5 sends no name, stores the acceptor's `peer_id`. A random `conn_tiebreak` picks the initiator, so the assertion names both outcomes exactly | — (guard; unchanged behaviour). Its first version expected a name on both records and failed in the first full Android run. A wait for the name then turned that into a deterministic timeout. The one-directional `PAIR_REQUEST` is pre-existing and recorded in STATUS problem 165 |
+| First pairing, trusted reconnect, explicit pairing mode, revocation and re-pairing | existing `PairingSessionIntegrationTest[s]`, `ExplicitPairingModeTest[s]`, `PeerRevocationTest[s]`, `NonCooperativeRevocationTest[s]`, `PingRaceAndReconnectTest[s]`, `RetiredConnectionPairingTest[s]`, `UnsolicitedPairingTest[s]` | every one runs the real handshake, so every one now runs the new `HELLO` | unchanged and green |
+
+### SEC-010 — external media controls (ADR-022 Amendment A2, CLAUDE.md rule 34, problem 166; Android only)
+
+| Area | Test | Proves | Detected the defect |
+|---|---|---|---|
+| Exhaustive refusal | `MusicSessionPlayerTest` — every mutating method is overridden | reflection over Media3 1.11.0's `Player`: no mutator falls through `ForwardingPlayer` | pre-fix: red (speed, repeat, shuffle, volume, media items, prepare, release, … fell through) |
+| Routing | — no external command reaches the real player | every mutator against a recording real player at a fixed position: the real player receives nothing; each supported command is exactly one transport call (table in ADR-022 A2) | pre-fix: red |
+| Stop, FF/RW, `setPlayWhenReady`, other items | — four cases | Stop → `pause`; fast-forward/rewind → `seek` by the player's own increments, clamped; `setPlayWhenReady` → play/pause; a seek to another media item is refused | pre-fix: red (Stop, FF/RW and `setPlayWhenReady` reached the player; the other-item seek was re-aimed at the current item) |
+| Media3's Play sequences | — Play from IDLE and ENDED | `Util.handlePlayButtonAction` on the wrapper: IDLE → `[play]` (no prepare), ENDED → `[seek(0), play]`, READY → `[play]` | pre-fix: red (prepare reached the player) |
+| Offered commands | — availability | all real commands offered → exactly `GRANTABLE`; none → only next/previous; the blocked list never | pre-fix: red (every real command offered) |
+| Listener forwarding | — every listener event | every `Player.Listener` callback reaches the session exactly as through a plain `ForwardingPlayer`, except `onAvailableCommandsChanged` (filtered); `removeListener` removes what `addListener` added | — (guards this change's wrapper; it caught two defects in its own draft: Kotlin `by` forwarded none of the 37 Java default callbacks, and a fresh wrapper per call leaked the session's listener past `release()`) |
+| The real app | `MusicSessionExternalControlTest` (instrumented, API 36 emulator) | the real `MediaSession`, reached through the token on the posted notification by a Media3 controller, a platform controller and media keys. **(A)** with a stand-in synchronised gate: 24 transport commands (11 Media3, 6 platform, 7 keys incl. STOP, FAST_FORWARD, REWIND, PLAY_PAUSE) each reach the gate exactly once and the real `ExoPlayer` (state, position, item, speed, repeat, shuffle, volume) does not change; speed, repeat, shuffle, volume, device volume, media items and prepare from both controllers change nothing; Play from ENDED (a follower holding the ended track) is `[seek(0), play]` and from IDLE `[play]`, the player never prepared; the controller is offered nothing beyond `GRANTABLE` (and Media3's own controller-local `COMMAND_RELEASE`) and the platform `PlaybackState` lacks speed, repeat, shuffle, prepare and play-from actions. **(B)** standalone: controller Play, a PAUSE key while playing, a PLAY key and Stop drive the real player; Stop pauses without going IDLE and keeps the queue position; the coexistence gain (set through ADR-027's owner) and the drift rate survive every external command; after the queue ends the session is released, the in-app Play restarts from the top, and the re-created session offers transport only and pauses through the coordinator | pre-fix (the 4104e81 wrapper, no callback): red — offered `PREPARE`, `SEEK_TO_MEDIA_ITEM`, `SET_SPEED_AND_PITCH`, `SET_SHUFFLE_MODE`, `SET_REPEAT_MODE`, `SET_PLAYLIST_METADATA`, `CHANGE_MEDIA_ITEMS`, `SET_VOLUME`, `SET_VIDEO_SURFACE`, `SET_TRACK_SELECTION_PARAMETERS`, `SET_MEDIA_ITEM`, `SET_AUDIO_ATTRIBUTES`; with that assertion skipped, a controller's Stop never reached the coordinator. After: 4 of 4 runs green |
+
+**Found during this phase's verification, not part of it (STATUS problem 167, open).**
+`PairingSessionIntegrationTest > StartRide is refused while the session is still pairing` hung once (23 min,
+killed) in `a.shutdown()`. A keepalive that `promote` started after `beginShutdown()` was joined by
+`awaitStopped()`, and the test's per-read clock stretches the keepalive's 6 s silence verdict to about an
+hour. This is pre-existing 5B.1 code that SEC-008 and SEC-010 do not touch. It is not fixed and needs
+approval. Until it is fixed, run the network suite under a Gradle test timeout, so that a recurrence fails
+rather than hangs.
+
+**Not automated, recorded honestly.** No real synchronised session runs in the instrumented test (the gate
+is a stand-in; the real gate's answer is `SyncPlaybackTransportOwnershipTest`). No live intercom duck (no
+authenticated peer on the emulator; the duck multipliers are `vectors/coexistence/`). Nothing SystemUI
+draws, nothing a helmet sends, nothing audible.
+
+**MANUAL REQUIRED — record results in `docs/test-results/`.** Hardware for each check is given in brackets.
+Rows needing the second phone are **PENDING — AUTHENTICATED PEER UNAVAILABLE** until one is available.
+Every iPhone row is **DEFERRED — HARDWARE NOT AVAILABLE**. None of these has been run.
+
+1. **Lock screen and media card, standalone** [OnePlus Nord 5]. Play a queue of three tracks. From the lock
+   screen and from the shade's media card, use play, pause, next, previous and the seek bar. Expect each to
+   act exactly as the in-app control does. Expect no speed, repeat or shuffle control on the card. If a
+   Stop control is shown, it pauses, keeps the position, and the card stays.
+2. **Helmet buttons, standalone** [OnePlus + helmet unit]. Single press is play/pause. Multi-press is
+   next/previous. If the unit sends fast-forward/rewind on a long press, it seeks 15 s forward or 5 s
+   back. Helmet volume changes the listening level, and after it RideLink's own volume slider is unchanged.
+   Record which keys the unit actually sends (diagnostics export).
+3. **Every transport command during a synchronised ride** [OnePlus + second Android phone]. Run it on
+   each phone in turn, once as leader and once as follower. From the lock screen and from the helmet, use
+   play, pause, Stop, the seek bar, fast-forward/rewind, next and previous. Expect the other phone to
+   follow every command. Stop pauses both phones and keeps the position. Nothing changes one phone alone.
+   Record alignment after each command against TEST_PLAN §5.2.
+4. **Play at the end of a track while following** [as 3]. On the follower, at the moment a track ends and
+   before the leader's next track starts, press Play on the lock screen. Expect the ended track to replay
+   on both phones, or the leader's next track to start on both. Never one phone alone.
+5. **Drift correction is untouched** [as 3]. During a long synchronised ride, with diagnostics showing a
+   rate nudge in force, press lock-screen and helmet controls. Expect the rate to return to exactly 1.0
+   when correction ends, and no external control to change it.
+6. **Ducking is untouched** [OnePlus + second phone + helmet unit; the intercom needs the authenticated
+   peer]. With the intercom live and music ducked, use lock-screen and helmet play/pause/seek and helmet
+   volume. Expect the duck level and its restoration to be unchanged. Volume changes only the listening
+   level.
+7. **Pairing and reconnect after the HELLO change** [OnePlus + second Android phone; the iPhone pair is
+   deferred].
+   - First pairing: the phone that accepted the connection shows the other's name on its confirmation
+     screen, and in its trusted list afterwards. The phone that dialled shows no name, and lists the
+     other phone by its peer ID. That is PROTOCOL §4.5's one-directional `PAIR_REQUEST`. It is
+     pre-existing (STATUS problem 165), so expect the same on the build before this change. Record which
+     phone showed which.
+   - Trusted reconnect: End Session, then reconnect without a code. Also turn Wi-Fi off and on mid-session.
+   - With a peer stored: a third phone (or a reset second phone) is refused unless "Pair a new phone" is
+     open.
+   - Forget the peer, then re-pair with six digits.
+8. **Mixed builds** [two Android phones, one on the build before this change]. Pair and reconnect in both
+   directions. A v1 `HELLO` still carrying the removed metadata, and one without it, must both be accepted.
+9. **A third-party controller** [OnePlus; optional]. A media-controller app granted notification access
+   offers transport only and cannot change speed, repeat, shuffle or the queue.
+
 ## Phase 5B.1 acceptance review — stopping transmission never waits on the network — STATUS problem 164 (2 December 2026)
 
 ADR-021 Amendment A10. The stop cases were written first and run against the unmodified sources; the last
@@ -790,6 +876,7 @@ Vector directories that exist specifically because of the correction pass:
 | `bulk-framing/` (ADR-023) | The RLB1 binary bulk-frame header: magic mismatch, negative/overflow `byte_length` (unsigned-length parsing, never a signed-overflow "negative length"), oversized chunk, truncated header, the exact 64 KiB boundary, multiple frames in one buffer, one-byte-at-a-time feed. A parser that allocates before validating length here is the resource-exhaustion vector ADR-023 exists to close. 15 rows |
 | `identity/` | SPKI formatting and pin semantics, including certificate re-issue with an unchanged key; the DER length/INTEGER encodings and the exact TBSCertificate bytes. A one-byte difference here produces a different `identity_spki_sha256` on one phone than the other, which presents to the user as an unexplained `pin_mismatch` mid-ride — i.e. exactly what a real attack looks like |
 | `dedup/` | `conn_tiebreak` pairs ⇒ which side's initiated connection survives. Catches an implementation that conflates initiator with leader |
+| `hello/` (SEC-008, ADR-012 A9) | What a `HELLO` carries and how one is decided. Two outgoing rows pin the exact five-field payload for fixed inputs. Twenty-two incoming rows cover current and v1 `HELLO`s with and without the removed device metadata (including partial and hostile metadata), the advisory SPKI, every required field missing or invalid, and pin decisions, each with the acceptor's verdict. A phone that put device metadata back into `HELLO`, or that let metadata rescue a malformed one, fails here. 24 rows |
 | `hex-identifiers/` (SEC-011) | Every hex identifier kind ⇒ valid or not, over canonical, boundary, uppercase, length and non-ASCII values. A `peer_id` of fullwidth digits validated on iOS and was refused on Android — one phone accepting an identifier the other cannot represent. 96 rows |
 | `display-name/` (SEC-009, ADR-012 A5/A7) | The one sanitising rule for a name another phone chose: what is removed, what is kept (ZWJ/ZWNJ, every script, emoji), the 64-scalar limit, and — since Phase 4B — that **no normalisation** is applied, so the result is the same on both phones and idempotent. Before Phase 4B the two platforms' NFC disagreed on ~20% of a differential fuzz. 69 rows |
 | `transfer-admission/` (SEC-012, ADR-023 A8) | Whether an offered file may be written at all, and the receive byte budget. One phone writing a file the other would refuse is a disk-exhaustion difference, not a cosmetic one. 25 rows |

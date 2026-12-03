@@ -165,6 +165,21 @@ class PairingSessionIntegrationTest {
             assertEquals(1, a.trustStore.all().size, "the losing candidate must not have written a pin of its own")
             assertEquals(1, b.trustStore.all().size)
 
+            // The stored name comes only from PAIR_REQUEST (PROTOCOL §4.5), sanitised where it enters.
+            // HELLO carries none since SEC-008 (ADR-012 Amendment A9) — and before that it was sent and
+            // never read — so this pins that removing it took nothing a user can see. Only the
+            // *initiator* of the surviving connection sends PAIR_REQUEST, so the acceptor stores the
+            // initiator's name and the initiator, told no name, stores the acceptor's peer_id
+            // (PairingExchange's fallback; pre-existing, unchanged, STATUS problem 165). A random
+            // conn_tiebreak decides which phone initiates, so both outcomes are named exactly.
+            val aStoredForB = assertNotNull(a.trustStore.byPeerId(b.peer.peerId)).displayName
+            val bStoredForA = assertNotNull(b.trustStore.byPeerId(a.peer.peerId)).displayName
+            assertTrue(
+                (bStoredForA == "A" && aStoredForB == b.peer.peerId.value) ||
+                    (aStoredForB == "B" && bStoredForA == a.peer.peerId.value),
+                "exactly the acceptor learns a name, from PAIR_REQUEST: A stored '$aStoredForB', B stored '$bStoredForA'",
+            )
+
             // PROTOCOL §4.5.1: the code was bound to one exporter, so pairing succeeding must
             // continue on that same socket rather than dial a fresh one.
             assertEquals(listOf(1, 1), dials(), "pairing must not open a second TLS connection")

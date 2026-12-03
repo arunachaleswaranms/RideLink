@@ -53,18 +53,24 @@ fun newMsgId(): String = UUID.randomUUID().toString()
 
 /** Builds the fixed envelope + type-specific payload for every Phase 1a session message. */
 object ControlMessages {
-    // PROTOCOL §4.1 HELLO has 9 wire fields plus the local peer_id; one param each is clearer
-    // than a wrapper object for something this small and this stable.
+    /**
+     * PROTOCOL §4.1 HELLO: exactly five payload fields, pinned by `protocol/vectors/hello/`.
+     *
+     * **There is deliberately no device metadata here** (SEC-008, ADR-012 Amendment A9). HELLO is
+     * written before the trust gate to whoever completed TLS, so a device name, platform, OS version
+     * or app version would be handed to an unauthenticated stranger — and no receiver ever read one.
+     * The human-readable name a user confirms travels only in PAIR_REQUEST (§4.5), only during an
+     * explicit pairing, and is sanitised where it enters. Do not add a field to this payload without
+     * a PROTOCOL change, an ADR amendment and a vector row.
+     *
+     * One parameter each is clearer than a wrapper object for something this small and this stable.
+     */
     @Suppress("LongParameterList")
     fun hello(
         localPeerId: PeerId,
         sessionId: SessionId,
         seq: Long,
         sentAtMonoUs: Long,
-        displayName: String,
-        platform: String,
-        osVersion: String,
-        appVersion: String,
         sessionIdProposal: SessionId,
         connTiebreak: ConnTiebreak,
         identitySpkiSha256: SpkiHash,
@@ -78,10 +84,6 @@ object ControlMessages {
             payload =
                 buildJsonObject {
                     put("peer_id", localPeerId.value)
-                    put("display_name", displayName)
-                    put("platform", platform)
-                    put("os_version", osVersion)
-                    put("app_version", appVersion)
                     putJsonArray("protocol_versions") { add(JsonPrimitive(ProtocolVersion.CURRENT)) }
                     put("session_id_proposal", sessionIdProposal.value)
                     // Advisory only (PROTOCOL §4.1): cross-checked against the TLS certificate,

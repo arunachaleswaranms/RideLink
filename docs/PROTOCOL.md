@@ -3,7 +3,13 @@
 **Status:** specification baseline for Phases 1–5. **Wire version:** `1` — and **V1 is still under
 construction, not yet a compatibility contract**; see §2 rule 4a for exactly what that permits and
 when it stops applying.
-**Last updated:** 29 November 2026, later the same day (Phase 3B security policy — §4.2 and §4.5:
+**Last updated:** 2 December 2026 (security remediation SEC-008 — §4.1: `HELLO` no longer carries
+`display_name`, `platform`, `os_version` or `app_version`. Nothing ever read them; a receiver ignores
+them when an older v1 build still sends them (§2 rule 1), which the new `vectors/hello/` pins. **This
+is a wire change** — four fields removed from one message, none added, none changed meaning — made
+under §2 rule 4a; `PAIR_REQUEST` keeps its `display_name` and `platform`. The accepted residual is
+recorded in §4.1; see [ADR-012 Amendment A9](DECISIONS/ADR-012-spki-peer-identity.md)).
+Previously 29 November 2026, later the same day (Phase 3B security policy — §4.2 and §4.5:
 with a trusted peer stored, an unknown identity is refused `untrusted_peer` unless the user has opened
 explicit pairing mode, and a refused handshake on a connection that reached the phone never changes
 session state. **No message, field, value or error code changed**; see
@@ -259,19 +265,45 @@ connection's `PAIR_CONFIRM` would satisfy §4.5's remote half for a *different* 
 ```json
 {
   "peer_id": "b7c1e0d9a4f28356",
-  "display_name": "Rider",
-  "platform": "android",
-  "os_version": "15",
-  "app_version": "0.1.0",
   "protocol_versions": [1],
   "session_id_proposal": "01J9Z4M0Q7XK2V8R3T6Y1N5B",
-  "identity_spki_sha256": "sha256:9f2c4b7e0a1d38f5c6b29e74d0a15f83c47b6e29d81a05f3c7b4e69d2a0f18b5c",
+  "identity_spki_sha256": "sha256:938a44abe44950481ccd985943bb4a04fe04d21b07a7a46e266f3f122c2903f7",
   "conn_tiebreak": "5e2a9c40b7f13d86e0a4c95b28f7d613"
 }
 ```
 
+This example is the `protocol-example-identity` row of `vectors/hello/`, and every value in it is
+fabricated.
+
+**`HELLO` carries no device metadata** ([ADR-012 Amendment A9](DECISIONS/ADR-012-spki-peer-identity.md), SEC-008).
+It is written before the trust gate to whoever completed TLS — including a phone that is about to be
+refused `untrusted_peer` or `pin_mismatch` — so it carries the five fields the handshake reads and
+nothing else: no device name, no platform, no OS version, no app version. The name a user confirms
+travels only in `PAIR_REQUEST` (§4.5), on the surviving connection, during a pairing, and is
+sanitised there; nothing in V1 needs a platform or version from the peer (§4.3's `CAPABILITIES` is
+the place for anything that ever does, after authentication).
+
+*Compatibility.* A v1 build from before 2 December 2026 still sends `display_name`, `platform`,
+`os_version` and `app_version` in `HELLO`. A receiver ignores them (§2 rule 1) — they never
+affected a decision, and `vectors/hello/` pins that a `HELLO` with them, without them, with only some
+of them, or with hostile values in them gets the same verdict and the same `HELLO_ACK`. The change
+is compatible in **both** directions: an older v1 receiver never required the four fields either (its
+acceptor reads exactly the five above), so it accepts the new `HELLO` unchanged. No field was added
+and none changed meaning, so §2 rule 4a is not even needed; it is named only because this is a V1
+wire change.
+
+*Residual, accepted.* Removing the metadata does not make the phone anonymous to a peer that
+completes TLS. `peer_id` and `identity_spki_sha256` are persistent by design — they *are* the pinned
+identity (ADR-012) — and the certificate presented in the TLS handshake carries the same public key,
+so any phone on the same network that completes a TLS handshake can recognise this phone again
+across sessions. That is inherent to pinning one long-lived key, and changing it is an identity
+redesign, which SEC-008 deliberately is not. What SEC-008 removes is everything *beyond* that
+correlator: what kind of phone it is, what it is called, and which builds it runs.
+
 | Field | Meaning |
 |---|---|
+| `peer_id` | 16 lowercase hex characters (§2). Persistent; selects the stored pin. |
+| `protocol_versions` | The wire versions this build speaks. `[1]` in V1. |
 | `identity_spki_sha256` | `"sha256:"` ‖ lowercase hex of `SHA-256(DER SubjectPublicKeyInfo)` of the sender's long-term identity key. The **only** pinned identity value ([ADR-012](DECISIONS/ADR-012-spki-peer-identity.md)). 64 hex characters. |
 | `conn_tiebreak` | 16 random bytes as 32 lowercase hex characters. Generated per app process per discovery session, stable across every connection that process opens or accepts in that session, never persisted, unrelated to `peer_id` and to the discovery handle. Used **only** by §4.2. |
 | `session_id_proposal` | Resolved deterministically on the surviving connection: the **leader's** proposal wins. |
@@ -558,7 +590,7 @@ A                                                                  B
 - Pairing is offered only while this discovery session has authenticated nobody. Once a peer has passed the trust gate, the session belongs to that identity until it ends (§4.2).
 - **Explicit pairing mode.** A phone that already has a trusted-peer record offers pairing to an identity with no stored pin **only** while its user has explicitly opened pairing mode ("Pair a new phone"); otherwise that identity is answered `ERROR { code: "untrusted_peer", fatal: true }` after `HELLO` and closed. Pairing mode admits one pairing and closes when it succeeds or fails, on any authentication, on Cancel, after 120 s, and whenever discovery restarts. A phone with no trusted-peer record pairs exactly as above, with no extra step. Pairing mode never touches a stored pin: a known `peer_id` with a different key is still `pin_mismatch` ([ADR-030 Amendment A2](DECISIONS/ADR-030-unauthenticated-connection-admission.md)). Local behaviour; no wire change.
 - On failure — either user refuses, a `PAIR_*` frame's advertised identity contradicts the certificate, a frame is malformed, or the exporter is unavailable — **nothing is persisted**, both sides drop the code, and the connection is closed as a *deliberate* end (not a link loss), so §10's reconnect ladder cannot silently re-offer a pairing someone just refused. A peer that refuses sends `ERROR { code: "pairing_rejected", fatal: true }` first; the receiver surfaces the peer's `code` to its user **only** if it is one of §4.6's defined codes, and otherwise reports `pairing_rejected`. A remote peer must not be able to choose the text of a security message.
-- **`display_name` is untrusted text** ([ADR-012 Amendment A5](DECISIONS/ADR-012-spki-peer-identity.md), SEC-009). A receiver sanitises `PAIR_REQUEST.display_name` before it reaches the prompt, the trusted-peer record or a log line, and again when a stored record is read: line breaks, tabs and Unicode space separators become one space; C0/C1 controls, every bidirectional control, invisible format characters, Hangul fillers, interlinear annotation, the tag block and U+FFFE/U+FFFF are removed (ZWJ/ZWNJ are kept); the result has single inner spaces and no leading/trailing space, and is at most **64 Unicode scalar values** counted as received (a longer name keeps 63 and ends in "…"). **No Unicode normalisation is applied** ([ADR-012 Amendment A7](DECISIONS/ADR-012-spki-peer-identity.md)): every scalar that survives is kept, in order, so the result depends on no platform's Unicode tables and sanitising it again changes nothing. The rule is pinned by `vectors/display-name/`. The name is shown as *reported by the other phone* and is **never** an authentication, authorisation or pairing input; `HELLO.display_name` is not read by a receiver. Local behaviour; no wire change.
+- **`display_name` is untrusted text** ([ADR-012 Amendment A5](DECISIONS/ADR-012-spki-peer-identity.md), SEC-009). A receiver sanitises `PAIR_REQUEST.display_name` before it reaches the prompt, the trusted-peer record or a log line, and again when a stored record is read: line breaks, tabs and Unicode space separators become one space; C0/C1 controls, every bidirectional control, invisible format characters, Hangul fillers, interlinear annotation, the tag block and U+FFFE/U+FFFF are removed (ZWJ/ZWNJ are kept); the result has single inner spaces and no leading/trailing space, and is at most **64 Unicode scalar values** counted as received (a longer name keeps 63 and ends in "…"). **No Unicode normalisation is applied** ([ADR-012 Amendment A7](DECISIONS/ADR-012-spki-peer-identity.md)): every scalar that survives is kept, in order, so the result depends on no platform's Unicode tables and sanitising it again changes nothing. The rule is pinned by `vectors/display-name/`. The name is shown as *reported by the other phone* and is **never** an authentication, authorisation or pairing input. `PAIR_REQUEST` is the only message that carries one: `HELLO` no longer does (§4.1, SEC-008), and a receiver ignores the `HELLO.display_name` an older v1 build still sends. Only the initiator of the surviving connection sends `PAIR_REQUEST`, so only the acceptor learns a name. The initiator's trusted peer record stores the acceptor's `peer_id` as its `display_name` (STATUS problem 165; unchanged by SEC-008, because the `HELLO` name was never read). Local behaviour; no wire change.
 - **Forgetting a trusted peer** ([ADR-012 Amendment A4](DECISIONS/ADR-012-spki-peer-identity.md), SEC-007) removes its record — the pin first, persisted second, a failed write reported to the user — and ends whatever it still holds: an authenticated connection with `BYE { reason: "user_ended" }` and a local deliberate end (its authentication generation, and with it every bulk token, retires), or — through the user-ended teardown — a reconnecting session it owns. A connection whose pin was decided before the forget is refused `untrusted_peer` at promotion. Afterwards that `peer_id` is an unknown identity: §4.5 pairing — with pairing mode if another record is stored — is the only way back, and writes a fresh pin only after both users confirm. Local behaviour; no wire change.
 - The **TLS exporter secret** binds the code to this specific TLS session and to both certificates. A man-in-the-middle terminates two distinct TLS sessions and therefore cannot produce matching codes on the two screens. This is what makes the confirmation a real check rather than theatre.
 
@@ -1564,6 +1596,7 @@ incompatibility a laptop-side test failure instead of a roadside mystery
 | `envelope/*.json` | encode/decode round-trip, unknown-field tolerance, unknown-type tolerance, oversize rejection (262 144 + 1), malformed rejection, and `MAX_JSON_NESTING_DEPTH` (§1): the deepest real frame accepted, arrays and objects at the limit accepted and one past it refused, the limit applied to an unknown envelope field, brackets inside strings and an escaped backslash before a closing quote, 100 000 / 40 000 / unbalanced-200 000 nesting refused without a crash, and a UTF-16 body refused, including one that hides 501 levels behind U+5C22 |
 | `hex-identifiers/*.json` | every hex identifier kind (§2's "hexadecimal means ASCII"): canonical, boundary, uppercase, length, fullwidth digit / lowercase / uppercase, Arabic-Indic digit and combining-mark values ⇒ valid or not |
 | `ulid-identifiers/*.json` | every ULID identifier kind (§2's "ULIDs mean ASCII too": `manifest_id`, `transfer_id`, `queue_item_id`, and `TRANSFER_OFFER`'s `transfer_id` through the codec): canonical and boundary values ⇒ valid; lowercase, I/L/O/U, wrong length, trailing LF, CRLF, fullwidth, look-alike, combining-mark, NUL, space and U+212A KELVIN SIGN values ⇒ refused |
+| `hello/*.json` | §4.1's `HELLO` shape (SEC-008, [ADR-012 Amendment A9](DECISIONS/ADR-012-spki-peer-identity.md)): the exact five-field `HELLO` and six-field `HELLO_ACK` field sets, the four device-metadata fields that must never be sent, exact `HELLO` payloads for fixed inputs, and the acceptor's verdict and `HELLO_ACK` on 22 incoming `HELLO`s — current and **legacy** (still carrying `display_name`/`platform`/`os_version`/`app_version`, partially or with hostile values) peers decided identically for unknown, trusted and pin-mismatched identities, the advisory SPKI absent/mismatched/malformed, and every malformed identifier refused before any `HELLO_ACK`. Replayed through each platform's production handshake over a real loopback socket |
 | `display-name/*.json` | §4.5's display-name rule ([ADR-012 Amendments A5 and A7](DECISIONS/ADR-012-spki-peer-identity.md)): raw name ⇒ sanitised name, compared scalar by scalar — removals, space mapping, collapse and trim, the 64-scalar limit, and no Unicode normalisation |
 | `transfer-admission/*.json` | §8.2's local admission of an offered file and the receive byte budget ([ADR-023 Amendment A8](DECISIONS/ADR-023-bulk-transfer-session-binding.md)) |
 | `keepalive/*.json` | §6's `PONG` correlation ([ADR-031 §3](DECISIONS/ADR-031-local-termination-never-waits-on-the-peer.md)), step by step: a held `PING` matched once and its duplicate refused, unsolicited and near-miss `t1`s refused without consuming anything, a late answer inside 6 s accepted and one microsecond past it refused, same-microsecond `t1`s bumped, out-of-order answers, a connection boundary forgetting everything, expiry and the 32-entry bound. Not a wire message — pinned because both phones must accept exactly the same answers as liveness |

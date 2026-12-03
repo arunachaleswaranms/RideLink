@@ -161,8 +161,6 @@ class SessionCoordinatorSecurityAlertTest {
             LocalHandshakeIdentity(
                 displayName = "test-device",
                 platform = "android",
-                osVersion = "test",
-                appVersion = "test",
                 connTiebreak = ConnTiebreak("d00dfeed" + "9".repeat(24)),
                 identitySpkiSha256 = SpkiHash("sha256:" + "be".repeat(32)),
             )

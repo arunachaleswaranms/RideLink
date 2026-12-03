@@ -37,8 +37,6 @@ class TestPeer(
         LocalHandshakeIdentity(
             displayName = displayName,
             platform = "android",
-            osVersion = "test",
-            appVersion = "test",
             connTiebreak = ConnTiebreakGenerator.generate(),
             identitySpkiSha256 = identity.identity.identitySpkiSha256,
         )

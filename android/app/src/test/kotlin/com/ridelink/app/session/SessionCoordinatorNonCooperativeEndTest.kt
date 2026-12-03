@@ -318,8 +318,6 @@ class SessionCoordinatorNonCooperativeEndTest {
     ) = LocalHandshakeIdentity(
         displayName = name,
         platform = "android",
-        osVersion = "test",
-        appVersion = "test",
         connTiebreak = ConnTiebreakGenerator.generate(),
         identitySpkiSha256 = identity.identitySpkiSha256,
     )

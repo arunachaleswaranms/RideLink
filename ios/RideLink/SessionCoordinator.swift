@@ -266,16 +266,14 @@ public final class SessionCoordinator {
         )
         #if canImport(UIKit)
         let deviceName = UIDevice.current.name
-        let osVersion = UIDevice.current.systemVersion
         #else
         let deviceName = ProcessInfo.processInfo.hostName
-        let osVersion = ProcessInfo.processInfo.operatingSystemVersionString
         #endif
+        // PAIR_REQUEST's name and platform (PROTOCOL §4.5). HELLO carries neither, and no OS or app
+        // version goes on the wire at all (SEC-008, ADR-012 Amendment A9).
         localIdentity = LocalHandshakeIdentity(
             displayName: deviceName,
             platform: "ios",
-            osVersion: osVersion,
-            appVersion: "0.1.0",
             connTiebreak: ConnTiebreakGenerator.generate(),
             identitySpkiSha256: identity.identitySpkiSha256
         )

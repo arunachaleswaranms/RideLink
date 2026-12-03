@@ -49,11 +49,17 @@ sealed class HandshakeOutcome {
     object ConnectionClosed : HandshakeOutcome()
 }
 
+/**
+ * What this device contributes to a control handshake and the pairing that may follow it.
+ *
+ * [displayName] and [platform] are **PAIR_REQUEST's** (PROTOCOL §4.5), sent only on the surviving
+ * connection during an explicit pairing — never in HELLO, which carries no device metadata at all
+ * (SEC-008, ADR-012 Amendment A9). There is deliberately no OS or app version here: nothing on the
+ * wire needs either.
+ */
 data class LocalHandshakeIdentity(
     val displayName: String,
     val platform: String,
-    val osVersion: String,
-    val appVersion: String,
     val connTiebreak: ConnTiebreak,
     /** This device's own `identity_spki_sha256` (ADR-012). Advisory on the wire; the certificate is authoritative. */
     val identitySpkiSha256: SpkiHash,
@@ -73,8 +79,10 @@ data class LocalHandshakeIdentity(
  * **Ordering.** PROTOCOL §4.1's diagram draws the pin check before HELLO, while its normative
  * table defines the pin as "the stored pin **for that `peer_id`**" — which HELLO is what carries.
  * Both are honoured: the certificate's own structural validity is checked before HELLO is sent
- * (so an expired or unverifiable certificate never gets a session's worth of device metadata out
- * of us), and the pin comparison happens once `peer_id` is known.
+ * (so an expired or unverifiable certificate never gets even this device's `peer_id` out of us),
+ * and the pin comparison happens once `peer_id` is known. HELLO itself carries identifiers only —
+ * no device name, platform or version (SEC-008, ADR-012 Amendment A9) — and an older v1 peer's
+ * HELLO that still carries them is decided exactly as if it did not (PROTOCOL §2 rule 1).
  */
 object ControlHandshake {
     @Suppress("ReturnCount")
@@ -99,10 +107,6 @@ object ControlHandshake {
                     sessionId = proposal,
                     seq = seqCounter.nextSeq(),
                     sentAtMonoUs = monotonicNowUs(),
-                    displayName = local.displayName,
-                    platform = local.platform,
-                    osVersion = local.osVersion,
-                    appVersion = local.appVersion,
                     sessionIdProposal = proposal,
                     connTiebreak = local.connTiebreak,
                     identitySpkiSha256 = local.identitySpkiSha256,
