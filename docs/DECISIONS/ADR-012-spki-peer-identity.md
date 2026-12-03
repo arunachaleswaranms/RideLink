@@ -452,6 +452,153 @@ local. **Residual:** confusable *letters* (Cyrillic "а" for Latin "a") are not 
 damage legitimate names, and the name is labelled as unverified precisely because a lookalike is
 possible; the six digits and the key fingerprint are what identify a phone.
 
+## Amendment A6 — 1 December 2026 — revocation never waits on the phone it revokes (Phase 4A N2, SEC-007)
+
+*Integration note (Amendment A10): point 4 is met on Android by `origin/main`'s form of the same fix (STATUS §4
+problem 123) — an `IOException` from the `PONG` write is caught and retires that connection through
+`endConnection`, and cancellation still propagates — rather than by a bare `runCatching`. Point 5's coordinator
+half (ending the reconnecting session) is superseded by Amendment A10, because a forget is offered in `IDLE`
+only; the control plane still reports the lifetime the peer owns.*
+
+**Context.** Amendment A4's revocation wrote `BYE user_ended` **first** and ended the connection only once
+the write returned, with no deadline on either platform. A forgotten phone running modified software with
+its original key — the case revocation exists for — only had to stop reading. Reproduced on Android with a
+trusted real-TLS peer that floods `PING`s and reads nothing: 15 s after `forget` + `revokePeer` the phone was
+still `CONNECTED` with its authentication generation live, and with it voice, transfers and bulk tokens; and
+since the session runtime joins the revocation before `shutdown()`, End Session could not finish either
+(rule 21). iOS awaited the same write — an actor re-entrancy point, so for as long as the peer withheld its
+reads every frame it sent was still read as authenticated.
+
+Fixing it exposed two more defects on Android that the old order had hidden:
+
+- **`ControlSocket.close()` itself blocked behind a stalled write.** A TLS close writes its `close_notify`
+  first, and Conscrypt's engine socket writes it through the same transport write lock an application write
+  holds. Measured with Conscrypt 2.6.3 (the provider the JVM suite uses): with a writer stalled by a
+  non-reading peer, `close()` — and `setSoLinger(0)` + `close()` — stayed blocked past 3 s on accepted and
+  dialled sockets alike, while `shutdownOutput()` returned in 1–2 ms and failed the stalled write with
+  `EPIPE`. So "close the socket to end the write" — the obvious deadline — would itself have hung, and it is
+  what kept `shutdown()` (End Session) open against a non-reading peer even before revocation was involved.
+- **A `PONG` write on the read loop was the one control write not caught.** Closing a socket under it threw
+  out of the read loop into the application scope, which has no handler — on Android, a process crash.
+
+**Decision.**
+
+1. **Authority first, courtesy second.** Revocation claims the connection (unchanged, under the lock
+   promotion decides under), **retires it at once** — the same `endConnection` a peer's `BYE` takes, with
+   `LinkLost(BYE, retiredGeneration)` and everything that hangs off it — and only then offers `BYE`. The
+   socket stays open for that courtesy alone: everything read from it from that instant fails the
+   generation gate or the `socket !== activeSocket` check and is dropped unanswered. iOS retires with no
+   suspension between the claim and the retirement.
+2. **`BYE` is best effort with a deadline that actually ends the write.** `writeFinalFrameAndClose`
+   (Android `ControlSocket`, iOS `ControlConnection`) races the write against `BYE_FLUSH_DEADLINE_MS` /
+   `byeFlushDeadlineMs` = **1 s** and closes the connection on success and on the deadline; the write is a
+   child that is joined after the close has ended it, so nothing outlives the call (rule 21). It is **not**
+   cut short by the caller's cancellation (Android `NonCancellable`; iOS an unstructured task that is
+   awaited): a revocation's own `LinkLost(BYE)` starts the teardown that cancels it, so a cancellable `BYE`
+   would leave even a reading peer with a bare close — see the review follow-up below. The deadline is what
+   bounds it, and teardown joins it. A `BYE` is a few hundred bytes, so a reading peer takes it at once
+   **unless other writes are queued ahead of it** (a manifest burst over a slow link): then a cooperative
+   peer can miss it too and sees the connection close instead, runs its own link-loss handling, and is
+   refused at the trust gate. That is the accepted cost of the bound — an unbounded `BYE` let a peer that
+   had stopped reading hold revocation and End Session indefinitely. `shutdown()`'s `BYE` uses the same
+   helper.
+3. **Closing never waits on the peer** (Android). `ControlSocket.close()` shuts the TCP output down beneath
+   TLS before the TLS close: that takes no lock, queues a FIN after every byte already written, and fails a
+   stalled write at once. The peer sees end-of-stream without a `close_notify`; Conscrypt readers return
+   `read() == -1` either way (measured), Network.framework reports a closed connection either way, and every
+   protocol on these sockets is length-delimited, so truncation is detected above TLS. This also bounds the
+   bulk transport's `close()`/`cancelActive()` that end a revoked peer's transfers. iOS needs no counterpart:
+   cancelling an `NWConnection` completes its pending sends with an error (measured: the flooding peer's
+   own blocked sends returned once its connection was closed).
+4. **The read loop's `PONG` write is caught**, like every other write the manager makes.
+5. **A link lost between the claim and the retirement** is reported as the lifetime the peer still owns
+   (`OWNS_LIFETIME` / `.ownsLifetime`), so the coordinator ends the reconnecting session rather than leaving a
+   revoked peer's reconnect ladder running.
+
+**Measured** (non-reading trusted peer, real TLS 1.3, both platforms, same tests before and after):
+
+| | Before | After (Android / iOS) |
+|---|---|---|
+| Session retired after `revokePeer` starts | never (still `CONNECTED`, generation live) | 17 ms / 20 ms |
+| `revokePeer` returns | never (Android: JUnit's 90 s bound; iOS: not within 5 s) | 1 009 ms / 1 019 ms |
+| End Session (`shutdown()`) returns | never | 1 014 ms / 1 015 ms |
+| Revocation racing `shutdown()` | never | 1 006 ms / 1 007 ms |
+| Forget not persisted (`NOT_PERSISTED`) + revoke | never | ends within the deadline |
+
+**Considered and not taken.** Refreshing keepalive liveness only on a `PONG` that answers an outstanding
+`PING` (the review found any plausible `PONG` accepted, on both platforms). It is not needed for
+revocation — retirement no longer waits on the keepalive or on anything the peer sends — and changing it is
+a keepalive redesign this amendment is not. Recorded in STATUS §4 with the Android keepalive's own wedge
+behind a stalled write (its `PING` write sits outside its timeout), which likewise does not involve
+revocation any more.
+
+**Not changed.** The trust store, `ForgetOutcome`, backup exclusion (SEC-006), promotion's re-proof, the
+six-digit re-pairing path, the `BYE` frame and its reasons. **No wire change.**
+
+**Pinned by** `NonCooperativeRevocationTest` / `NonCooperativeRevocationTests` (five each: retired before the
+`BYE`, ends within the deadline; not persisted yet revoked; racing `shutdown()`; End Session; and a reading
+peer still receiving its `BYE` when the revocation is cancelled inside its own `LinkLost`) plus the existing
+`PeerRevocationTest[s]`. Mutation checks: writing `BYE` before retiring, or removing the `PONG` guard, each
+turns these tests red (Android); making the `BYE` cancellable again turns the last case red on both
+platforms (iOS 3 of 3 runs); restoring Conscrypt's plain `close()` hangs them (the before run).
+
+**Review follow-up (same day).** An independent review of this amendment found the regression the last test
+now pins: the first version closed the connection *on cancellation*, and in production the revocation's own
+`LinkLost(BYE)` moves the session to `ENDING`, whose teardown cancels the very work the revocation runs in —
+so a phone that was reading could lose its `BYE` to a bare close and reconnect instead of ending, which the
+old order never did. Fixed as Decision 2 now reads. The review found no security issue in the amendment.
+
+
+## Amendment A7 — 1 December 2026 — a display name is sanitised without Unicode normalisation (Phase 4B P1, SEC-009)
+
+**Context.** Amendment A5's step 3 applied NFC. The two platforms reach NFC through different
+implementations — `java.text.Normalizer` on the JVM (and Android's ICU on a phone) and Foundation's
+`precomposedStringWithCanonicalMapping` on iOS — and the Phase 4 cumulative review's differential fuzz of
+the real functions found them disagreeing on 17 175 of 80 000 and 22 279 of 100 000 inputs, with iOS's
+result **not idempotent** on 4 302 and 6 010 (Kotlin's on none). Reproduced unchanged in Phase 4B before
+any change. Examples: U+0F73 decomposed and its marks reordered differently, and differently again on a
+second pass; the old-Hangul pair U+1101 U+1176 composed by Foundation into the unrelated syllable U+B098.
+The security property held throughout — no control, bidi, format, tag or surrogate scalar in any output,
+never more than 64 — but the rule was not the mirrored, vector-pinned rule A5 claimed, and a non-idempotent
+sanitiser is applied again on every store read and write, so a stored name could drift.
+
+**What NFC was for, and why it is not needed.** A5 gave one reason: so that "a precomposed and a decomposed
+spelling of the same name are one name and one length". Neither half carries weight. A display name is never
+compared, matched, deduplicated or used as a key — not by a trust decision (A5 §4) and, checked for this
+amendment, not by anything else on either platform; a decomposed spelling renders as the precomposed one; and
+the length limit exists to bound storage and layout, which a scalar count does whatever the spelling.
+Normalisation also contradicted A5's own design principle: the code-point lists are explicit *because*
+Unicode tables move with the Unicode version, and NFC is a Unicode table.
+
+**Decision.** Step 3 is removed. The rule is now four steps over Unicode scalar values — map line breaks,
+tabs and space separators to one space; remove the listed scalars (ZWJ/ZWNJ kept); collapse and trim
+spaces; keep at most **64 scalars counted as received** (63 and "…" beyond that, dropping a dangling
+space/ZWJ/ZWNJ). Every surviving scalar is kept, in order. Consequences:
+
+- **Identical on both phones by construction**: each step is a lookup in the same explicit list, so no
+  platform's Unicode data is consulted at all.
+- **Idempotent by construction**: the output contains no scalar step 1 or 2 acts on, no space run, no
+  leading or trailing space, and at most 64 scalars, so a second pass changes nothing. The generator checks
+  `sanitize(expect) == expect` for every row and both platforms check `sanitize(sanitize(x)) == sanitize(x)`.
+- **A decomposed name reaches the limit sooner** (64 scalars of NFD é is 32 visible letters). Accepted: the
+  limit is a storage and layout bound, and a name that long is truncated with a visible "…" either way.
+- **Stored records need no migration**: a name sanitised under A5 is already a fixed point of this rule
+  (A7 performs a subset of A5's steps), so it is displayed exactly as before.
+- **Unchanged**: every removal, the ZWJ/ZWNJ exception, international scripts, emoji sequences, the
+  "reported by the other phone" label, and that a display name is never an authentication, authorisation or
+  pairing input. No wire change.
+
+**Alternatives rejected.** *One NFC implementation shipped to both platforms* — a Unicode data table and a
+composition algorithm maintained by hand, for a property nothing uses. *Keeping both platform NFCs and
+recording the divergence as a residual* — leaves iOS non-idempotent. *Iterating Foundation's NFC to a fixed
+point* — makes iOS idempotent but still different from Android.
+
+**Evidence.** `protocol/vectors/display-name/` 60 → 69 rows (the review's divergent inputs, decomposed and
+singleton forms kept as sent, a decomposed name at the limit); before the change 11 rows failed on Android
+and 12 on iOS, three of them also on iOS's idempotency assertion. After: both platforms green, and the
+review's own fuzz harness reports 0 divergent and 0 non-idempotent outputs on 355 799 inputs (its three
+sets plus a fresh 150 000), with the generator's Python transcription agreeing with both.
+
 ## Amendment A10 — 3 December 2026 — integration: Forget is offered in `IDLE` only, its outcome is memory first, and promotion re-proves the pin once
 
 **Context.** The security remediation (Amendments A3–A9; SEC-001 to SEC-012) was developed from `4104e81` in
@@ -470,7 +617,7 @@ which sentences no longer hold.
    connected session through revocation, and calling `endSession()` for a reconnecting owner) is not
    integrated, so `retireSession` stays the one teardown owner (ADR-026). The control plane's own revocation —
    Android `PeerRevocation`, iOS `ControlSessionManager.revokePeer`, the lifetime-revoked flag, `BYE user_ended`
-   and then the `LinkLost(BYE)` boundary, bounded by Amendment A8 — is **kept with its tests** as a property of
+   and then the `LinkLost(BYE)` boundary, its `BYE` bounded by Amendment A6 — is **kept with its tests** as a property of
    the control plane. It has no production caller.
 2. **Persistence: memory first** (product decision; Amendment A4 point 5 stands, Amendment A1 point 2's
    "throws and leaves the record trusted" is superseded). `TrustedPeerStore.forget` removes the record from

@@ -128,6 +128,10 @@ def run_sync(previous_revision: int, events: list[dict], limits: dict | None = N
                     raise Aborted("manifest_sequence_error")
                 if open_sync["kind_field"] == "full" and ev.get("removed"):
                     raise Aborted("manifest_sequence_error")
+                # Phase 4A P4 / ADR-013 Amendment A2: a page carries at least one item. A sender closes
+                # a page only when the next entry would not fit, and sends an empty library as no pages.
+                if not ev["entries"] and not ev.get("removed"):
+                    raise Aborted("manifest_sequence_error")
                 announced = open_sync["total_entries"] + open_sync["total_removed"]
                 if open_sync["expected_page"] >= announced:
                     raise Aborted("manifest_sequence_error")  # more pages than announced items
@@ -468,7 +472,39 @@ def build() -> list[dict]:
             previous_revision=6,
             events=[begin(total_entries=2), page(page_index=0, entries=[]), page(page_index=1, entries=[]), page(page_index=2, entries=[])],
             expect={"error": "manifest_sequence_error", "committed": False, "final_revision": 6},
-            note="Empty pages cost nothing to send; N announced items allow at most N pages.",
+            note="Empty pages cost nothing to send: the first one is refused on arrival (ADR-013 Amendment A2), and N announced items allow at most N pages regardless.",
+        )
+    )
+    rows.append(
+        row(
+            "an-empty-page-aborts-on-arrival",
+            previous_revision=6,
+            events=[begin(total_entries=2), page(page_index=0, entries=[])],
+            expect={"error": "manifest_sequence_error", "committed": False, "final_revision": 6},
+            note="Phase 4A P4: a page that stages nothing is never legitimate; before ADR-013 Amendment A2 this row left the sync open with no error.",
+        )
+    )
+    rows.append(
+        row(
+            "an-empty-page-aborts-even-when-the-totals-would-still-balance",
+            previous_revision=6,
+            events=[
+                begin(total_entries=2),
+                page(page_index=0, entries=[]),
+                page(page_index=1, entries=[DEFAULT_ENTRY, e("c")]),
+                end(page_count=2, total_entries=2, digest=digest_for([DEFAULT_ENTRY, e("c")], [])),
+            ],
+            expect={"error": "manifest_sequence_error", "committed": False, "final_revision": 6},
+            note="Phase 4A P4: before ADR-013 Amendment A2 this sequence committed revision 7 — the empty page cost a page slot and nothing else.",
+        )
+    )
+    rows.append(
+        row(
+            "an-empty-delta-page-aborts-on-arrival",
+            previous_revision=6,
+            events=[begin(kind_field="delta", base_revision=6, total_entries=1, total_removed=1), page(page_index=0, entries=[], removed=[])],
+            expect={"error": "manifest_sequence_error", "committed": False, "final_revision": 6},
+            note="A delta page needs an entry or a removal; neither is nothing.",
         )
     )
     rows.append(

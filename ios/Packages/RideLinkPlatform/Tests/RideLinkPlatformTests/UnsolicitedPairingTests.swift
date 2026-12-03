@@ -70,6 +70,7 @@ final class UnsolicitedPairingTests: XCTestCase {
         XCTAssertTrue(opened, "the user opens pairing mode to pair a new phone")
 
         let (squatter, outcome) = try await HostileHosts.helloAs(stranger, port: port)
+        defer { squatter.close() } // Phase 4A N3: closed on every path — a started connection otherwise lives for the rest of the process.
         guard case .success = outcome else { return XCTFail("\(outcome)") }
         let prompted = await promptShown(sut)
         XCTAssertTrue(prompted)
@@ -108,6 +109,7 @@ final class UnsolicitedPairingTests: XCTestCase {
         XCTAssertTrue(reconnecting)
 
         let (squatter, _) = try await HostileHosts.helloAs(stranger, port: port)
+        defer { squatter.close() } // Phase 4A N3: closed on every path — a started connection otherwise lives for the rest of the process.
         let squatterLog = HostileHosts.Recorder(squatter, as: stranger)
         let closed = await squatterLog.await({ $0 == HostileHosts.closed })
         XCTAssertTrue(closed, "the stranger was kept during a reconnect: \(squatterLog.seen)")
@@ -182,6 +184,7 @@ final class UnsolicitedPairingTests: XCTestCase {
         let port = try await sut.startListening(local: sutPeer.local)
 
         let (squatter, _) = try await HostileHosts.helloAs(stranger, port: port)
+        defer { squatter.close() } // Phase 4A N3: closed on every path — a started connection otherwise lives for the rest of the process.
         let prompted = await promptShown(sut)
         XCTAssertTrue(prompted)
         let squatterLog = HostileHosts.Recorder(squatter, as: stranger)
@@ -201,6 +204,7 @@ final class UnsolicitedPairingTests: XCTestCase {
         let port = try await sut.startListening(local: sutPeer.local)
 
         let (squatter, _) = try await HostileHosts.helloAs(stranger, port: port)
+        defer { squatter.close() } // Phase 4A N3: closed on every path — a started connection otherwise lives for the rest of the process.
         let prompted = await promptShown(sut)
         XCTAssertTrue(prompted)
         let squatterLog = HostileHosts.Recorder(squatter, as: stranger)

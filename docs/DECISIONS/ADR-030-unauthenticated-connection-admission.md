@@ -333,3 +333,32 @@ Three existing tests were **re-based, not deleted**, because their phone A alrea
 then met a new one — which now legitimately needs pairing mode: `UnsolicitedPairingTest[s]`'s
 preemption test and both Amendment A1 tests. Mutation checks: making `permitsPairing` always true turns
 7 tests red on each platform; not spending pairing mode on a dropped link turns 1 red (Android).
+
+## Amendment A3 — 1 December 2026 — a connection's deadline belongs to that connection (Phase 4A N1, SEC-004/SEC-005)
+
+**Context.** iOS's `ControlListener` keyed its in-flight handshakes, their whole-handshake deadline and
+their completion hop by `ObjectIdentifier(connection)`. Swift guarantees an `ObjectIdentifier` is unique
+only for its object's lifetime, and the allocator hands a freed connection's address to the next one
+(10 000 of 10 000 trials in the review). So a connection that failed fast left a deadline behind that
+cancelled whichever later connection had been allocated at the same address, mid-handshake; and a late
+completion of an expired connection could, in principle, hand a later, unfinished one to `accept()`
+(`ControlHandshake` then refuses it for lacking `security`, so availability only). The same listener
+serves the bulk-transfer port. Android's tracking set holds strong references and was not affected.
+
+**Decision.** Each admitted connection gets a lifecycle id the listener assigns once and never reuses
+(a per-listener `UInt64` counter, queue-confined). The handshake deadline, the handshake's completion and
+the handoff deadline each carry that id; whichever runs second finds its entry gone and does nothing.
+Limits, the 5 s handshake deadline and the handoff deadline are unchanged. **No wire change; Android
+unchanged.**
+
+**Measured.** Deterministic (deadline D; #1 fails at once; #2 arrives at D/2 needing 0.8·D, inside its
+own deadline): **12/12** rounds lost the legitimate handshake before, **0/12** after. Real TLS 1.3 at a
+600 ms deadline with a stranger on `::1` churning failing connections: control listener **5/20** real-peer
+handshakes lost before, **0/20** after; bulk listener **4/12** transfers lost before, **0/12** after. The
+review's own harness at the production 5 s deadline, 40 real-peer connects per run, three runs: **11/120**
+lost with the stranger churning and **2/120** without it before, **0/120** and **0/120** after.
+
+**Pinned by** `ListenerConnectionIdentityTests` (iOS): the deterministic case, a late completion of an
+expired connection handing nothing over, and both production users of the listener — the control listener
+and the bulk transfer listener — over real TLS with a churning stranger.
+

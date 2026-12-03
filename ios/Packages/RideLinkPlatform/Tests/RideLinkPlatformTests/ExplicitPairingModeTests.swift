@@ -73,6 +73,7 @@ final class ExplicitPairingModeTests: XCTestCase {
     private func strangerKnocks(_ port: UInt16, as stranger: TestPeer? = nil) async throws -> [String] {
         let who = try stranger ?? HostileHosts.stranger()
         let (socket, outcome) = try await HostileHosts.helloAs(who, port: port)
+        defer { socket.close() } // Phase 4A N3: closed on every path — a started connection otherwise lives for the rest of the process.
         guard case .success = outcome else {
             XCTFail("the stranger's own side of HELLO should complete: \(outcome)")
             return []
@@ -329,6 +330,7 @@ final class ExplicitPairingModeTests: XCTestCase {
 
         // The trusted peer's own peer_id, a different key: a reinstall or an impersonation.
         let (socket, _) = try await HostileHosts.helloAs(try HostileHosts.stranger(peer.peerId.value), port: port)
+        defer { socket.close() } // Phase 4A N3: closed on every path — a started connection otherwise lives for the rest of the process.
         let impostorLog = HostileHosts.Recorder(socket, as: try HostileHosts.stranger(peer.peerId.value))
         let closed = await impostorLog.await({ $0 == HostileHosts.closed })
         XCTAssertTrue(closed)
@@ -397,6 +399,7 @@ final class ExplicitPairingModeTests: XCTestCase {
 
         let impostor = try HostileHosts.stranger(peer.peerId.value)
         let (socket, _) = try await HostileHosts.helloAs(impostor, port: port)
+        defer { socket.close() } // Phase 4A N3: closed on every path — a started connection otherwise lives for the rest of the process.
         let impostorLog = HostileHosts.Recorder(socket, as: impostor)
         let closed = await impostorLog.await({ $0 == HostileHosts.closed })
         XCTAssertTrue(closed)

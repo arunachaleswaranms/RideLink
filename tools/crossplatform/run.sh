@@ -21,16 +21,24 @@
 # against Android's own TLS stack — the pre-existing limitation the Phase 1b security spike records.
 #
 # Usage: tools/crossplatform/run.sh [report-dir]
+#
+# Bounded (Phase 4A N3): the whole gate fails after RIDELINK_GATE_DEADLINE_S seconds (default 900),
+# stopping both halves — test processes included — with their logs kept, rather than waiting forever.
 set -uo pipefail
+# Each background half gets a process group of its own, so the deadline can stop all of it: `swift
+# test` runs the tests in a child process, and a group is the only handle that reaches it.
+set -m
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 DIR="${1:-$(mktemp -d "${TMPDIR:-/tmp}/ridelink-cross.XXXXXX")}"
 mkdir -p "$DIR"
 rm -f "$DIR"/ios-* "$DIR"/android-*
 JDK="${RIDELINK_JDK21:-/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home}"
+DEADLINE_S="${RIDELINK_GATE_DEADLINE_S:-900}"
 
 echo "cross-platform interop gate"
 echo "  report directory: $DIR"
+echo "  deadline: ${DEADLINE_S}s"
 
 (
   cd "$ROOT"
@@ -50,8 +58,19 @@ IOS_PID=$!
 ) >"$DIR/android.log" 2>&1 &
 ANDROID_PID=$!
 
+(
+  sleep "$DEADLINE_S"
+  echo "deadline of ${DEADLINE_S}s passed; stopping both halves" >"$DIR/deadline-expired"
+  kill -TERM -- "-$IOS_PID" "-$ANDROID_PID" 2>/dev/null
+  sleep 10
+  kill -KILL -- "-$IOS_PID" "-$ANDROID_PID" 2>/dev/null
+) &
+WATCHDOG_PID=$!
+
 wait "$IOS_PID"; IOS_STATUS=$?
 wait "$ANDROID_PID"; ANDROID_STATUS=$?
+kill -- "-$WATCHDOG_PID" 2>/dev/null
+wait "$WATCHDOG_PID" 2>/dev/null
 
 echo "  swift test exit: $IOS_STATUS"
 echo "  gradle test exit: $ANDROID_STATUS"
@@ -59,6 +78,10 @@ echo "  gradle test exit: $ANDROID_STATUS"
 python3 "$ROOT/tools/crossplatform/compare.py" "$DIR"
 VERDICT=$?
 
+if [ -f "$DIR/deadline-expired" ]; then
+  echo "GATE FAILED — the ${DEADLINE_S}s deadline expired; logs in $DIR"
+  exit 1
+fi
 if [ "$IOS_STATUS" -ne 0 ] || [ "$ANDROID_STATUS" -ne 0 ] || [ "$VERDICT" -ne 0 ]; then
   echo "GATE FAILED — logs in $DIR"
   exit 1

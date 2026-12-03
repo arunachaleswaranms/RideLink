@@ -104,7 +104,10 @@ sealed class ManifestSyncEvent {
         val reason: String,
     ) : ManifestSyncEvent()
 
-    /** PROTOCOL §8.1 rule 6: 10 s between consecutive frames of an open synchronisation. */
+    /**
+     * PROTOCOL §8.1 rule 6 (10 s without a frame that advances the open synchronisation) or rule 12 (300 s
+     * since it opened) expired — see [ManifestSyncDeadlines].
+     */
     object Timeout : ManifestSyncEvent()
 
     /** PROTOCOL §8.1 rule 7: staging is in-memory/session-scoped, never persisted. */
@@ -206,9 +209,16 @@ class ManifestSyncStateMachine(
         if (sync.kind == ManifestKind.FULL && event.removed.isNotEmpty()) {
             return abortAndReturn(ManifestSyncError.SEQUENCE_ERROR)
         }
+        // Phase 4A P4, rule 11: a page carries at least one item. A sender closes a page only when the
+        // next entry would not fit (PROTOCOL §8.1 "Page sizing"), and an empty library is sent as no pages
+        // at all — so an empty page is never legitimate, and accepting it let a peer hold a
+        // synchronisation open with frames that staged nothing.
+        if (event.entries.isEmpty() && event.removed.isEmpty()) {
+            return abortAndReturn(ManifestSyncError.SEQUENCE_ERROR)
+        }
         // SEC-012, rule 11: the announced totals are enforced **as pages arrive**, not only at
-        // MANIFEST_END. Every legitimate page carries at least one item, so a synchronisation of N
-        // items has at most N pages; and nothing beyond the announced counts is ever staged.
+        // MANIFEST_END, and nothing beyond the announced counts is ever staged. (With empty pages refused,
+        // N items take at most N pages by construction; the check below keeps that bound explicit.)
         if (sync.expectedPage.toLong() >= sync.totalEntries.toLong() + sync.totalRemoved.toLong()) {
             return abortAndReturn(ManifestSyncError.SEQUENCE_ERROR)
         }
@@ -271,4 +281,57 @@ class ManifestSyncStateMachine(
         open = null
         return ManifestSyncStepResult.Aborted(reason)
     }
+}
+
+/**
+ * Phase 4A P4 (PROTOCOL §8.1 rules 6 and 12, ADR-013 Amendment A2): what one applied event does to an open
+ * synchronisation's two deadlines. The coordinator owns the timers; [ManifestSyncDeadlines] owns the decision.
+ */
+enum class ManifestSyncDeadlineEffect {
+    /** Nothing is open: cancel both timers. */
+    CANCEL,
+
+    /** A synchronisation opened: arm rule 6's per-frame timer **and** rule 12's whole-synchronisation timer. */
+    OPENED,
+
+    /** A page was staged: re-arm rule 6's per-frame timer. Rule 12's timer is never re-armed. */
+    ADVANCED,
+
+    /**
+     * The open synchronisation did not move. Neither timer moves, so a frame that advances nothing can never
+     * keep a synchronisation open.
+     */
+    UNCHANGED,
+}
+
+/**
+ * Phase 4A P4: the two bounds on an open manifest synchronisation, and the pure table that says which event
+ * moves which. Mirrors iOS's `ManifestSyncDeadlines`.
+ *
+ * - Rule 6, [PAGE_TIMEOUT_MS]: 10 s between consecutive frames **that advance it** (a `MANIFEST_BEGIN` that
+ *   opened it, a `MANIFEST_PAGE` that staged something).
+ * - Rule 12, [SYNC_TIMEOUT_MS]: 300 s for the whole synchronisation, from the `MANIFEST_BEGIN` that opened it,
+ *   never re-armed. Rule 6 alone let a peer drip one-item pages 9.9 s apart for as many pages as it announced
+ *   items — ≈139 h for 50 000. A sender builds its pages before sending and sends them back to back
+ *   (PROTOCOL §8.1), so the largest manifest this phone will stage (32 MiB of staged cost) needs about
+ *   4.5 min even at a sustained 1 Mbit/s; 300 s never ends a working link's synchronisation.
+ */
+object ManifestSyncDeadlines {
+    const val PAGE_TIMEOUT_MS = 10_000L
+    const val SYNC_TIMEOUT_MS = 300_000L
+
+    fun effect(
+        event: ManifestSyncEvent,
+        result: ManifestSyncStepResult,
+        syncOpen: Boolean,
+    ): ManifestSyncDeadlineEffect =
+        when {
+            !syncOpen -> ManifestSyncDeadlineEffect.CANCEL
+            // Every refusal closes the synchronisation, so an open one after a non-Continue result cannot
+            // happen; were it to, nothing advanced.
+            result !is ManifestSyncStepResult.Continue -> ManifestSyncDeadlineEffect.UNCHANGED
+            event is ManifestSyncEvent.Begin -> ManifestSyncDeadlineEffect.OPENED
+            event is ManifestSyncEvent.Page -> ManifestSyncDeadlineEffect.ADVANCED
+            else -> ManifestSyncDeadlineEffect.UNCHANGED
+        }
 }

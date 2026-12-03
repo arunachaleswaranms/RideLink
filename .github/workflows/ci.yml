@@ -7,6 +7,8 @@ on:
       - "android/**"
       - "ios/**"
       - "protocol/**"
+      - "tools/generate_*_vectors.py"
+      - "tools/check_vector_generators.sh"
       - ".github/workflows/ci.yml"
   pull_request:
     branches: [main]
@@ -14,6 +16,8 @@ on:
       - "android/**"
       - "ios/**"
       - "protocol/**"
+      - "tools/generate_*_vectors.py"
+      - "tools/check_vector_generators.sh"
       - ".github/workflows/ci.yml"
   workflow_dispatch:
 
@@ -25,6 +29,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Phase 4B (P5): every shared-vector generator is re-run and the committed tree must be exactly what
+  # they produce. Generators are discovered by name, so none can be left out of the check.
+  vectors:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Re-run every vector generator and diff
+        run: ./tools/check_vector_generators.sh
+
   android:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -110,10 +125,14 @@ jobs:
           xcrun --sdk iphonesimulator --show-sdk-version
           swift --version
 
+      # Phase 4A N3: per-step bounds, so a hung test fails its own step with its log rather than
+      # silently consuming the whole job's 30 minutes.
       - name: RideLinkCore tests
+        timeout-minutes: 10
         run: swift test --package-path ios/Packages/RideLinkCore
 
       - name: RideLinkPlatform tests
+        timeout-minutes: 15
         run: swift test --package-path ios/Packages/RideLinkPlatform
 
       - name: Build unsigned Debug simulator target

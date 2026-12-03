@@ -397,6 +397,72 @@ class SharedLibraryResourceLimitsTest {
             scope.coroutineContext[Job]!!.cancel()
         }
 
+    /**
+     * Phase 4A P4 (PROTOCOL §8.1 rule 12, ADR-013 Amendment A2): rule 6 is re-armed by every page, so one
+     * item every 9 s kept a 50 000-item synchronisation — and its staging — open for ≈139 h. The whole
+     * synchronisation now has 300 s from its `MANIFEST_BEGIN`, however steadily it keeps sending.
+     */
+    @Test
+    fun `pages dripped inside the per-frame deadline cannot keep a synchronisation open past the whole-sync deadline`() =
+        runTest {
+            val session = FakeTransferSessionPort(generation = 1L, peerSpki = peerA)
+            val (coordinator, scope) = newCoordinator(session, FakeBulkTransportPort())
+            runCurrent()
+            val dripMs = MANIFEST_PAGE_TIMEOUT_MS - 1_000
+            val pages = (MANIFEST_SYNC_TIMEOUT_MS / dripMs + 2).toInt() // runs past the 300 s mark
+            val drip = library(pages).map(ManifestPaging::clampEntry)
+            submit(session, begin(drip.size, drip.size))
+            drip.forEachIndexed { i, one ->
+                submit(session, page(i, listOf(one)))
+                runCurrent()
+                advanceTimeBy(dripMs) // never long enough for rule 6
+            }
+            submit(session, end(drip, drip.size))
+            advanceUntilIdle()
+            assertTrue(coordinator.remoteEntries.value.isEmpty(), "a synchronisation outlived its 300 s and committed")
+            scope.coroutineContext[Job]!!.cancel()
+        }
+
+    @Test
+    fun `the same drip inside the whole-sync deadline still commits`() =
+        runTest {
+            val session = FakeTransferSessionPort(generation = 1L, peerSpki = peerA)
+            val (coordinator, scope) = newCoordinator(session, FakeBulkTransportPort())
+            runCurrent()
+            val dripMs = MANIFEST_PAGE_TIMEOUT_MS - 1_000
+            val pages = (MANIFEST_SYNC_TIMEOUT_MS / dripMs - 2).toInt() // ends before the 300 s mark
+            val drip = library(pages).map(ManifestPaging::clampEntry)
+            submit(session, begin(drip.size, drip.size))
+            drip.forEachIndexed { i, one ->
+                submit(session, page(i, listOf(one)))
+                runCurrent()
+                advanceTimeBy(dripMs)
+            }
+            submit(session, end(drip, drip.size))
+            advanceUntilIdle()
+            assertEquals(pages, coordinator.remoteEntries.value.size)
+            scope.coroutineContext[Job]!!.cancel()
+        }
+
+    /** Phase 4A P4: a page that stages nothing ends the synchronisation and releases what it had staged. */
+    @Test
+    fun `an empty page ends the synchronisation and nothing it staged can commit`() =
+        runTest {
+            val session = FakeTransferSessionPort(generation = 1L, peerSpki = peerA)
+            val (coordinator, scope) = newCoordinator(session, FakeBulkTransportPort())
+            runCurrent()
+            val two = library(2).map(ManifestPaging::clampEntry)
+            // The totals still balance at END (2 entries, 2 pages), so only the empty-page rule refuses this:
+            // under the previous rule it committed.
+            submit(session, begin(2, 2))
+            submit(session, page(0, emptyList()))
+            submit(session, page(1, two))
+            submit(session, end(two, 2))
+            advanceUntilIdle()
+            assertTrue(coordinator.remoteEntries.value.isEmpty(), "a synchronisation with an empty page committed")
+            scope.coroutineContext[Job]!!.cancel()
+        }
+
     private fun sha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
     private companion object {
@@ -407,5 +473,6 @@ class SharedLibraryResourceLimitsTest {
         const val BULK_PORT = 45_000
         const val PLENTY = 64L * 1024 * 1024 * 1024
         const val MANIFEST_PAGE_TIMEOUT_MS = 10_000L
+        const val MANIFEST_SYNC_TIMEOUT_MS = 300_000L
     }
 }

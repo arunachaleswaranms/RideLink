@@ -9,7 +9,9 @@ import com.ridelink.core.security.HandshakeAdmission
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ClosedReceiveChannelException
@@ -61,6 +63,17 @@ sealed class FrameReadResult {
 }
 
 /**
+ * Phase 4A N2 (ADR-012 Amendment A6, PROTOCOL §4.6): the longest a closing `BYE` may wait to be written
+ * before the socket is closed under it ([ControlSocket.writeFinalFrameAndClose]). A `BYE` is a few hundred
+ * bytes, so a peer that is reading takes it at once **unless other writes are already queued ahead of it** —
+ * a manifest burst over a slow link, say. Then a reading peer can miss it too, and sees the connection close
+ * instead: the trade made here, because an unbounded `BYE` let a peer that had stopped reading hold
+ * revocation and End Session indefinitely. Package-level rather than in [ControlSessionManager]'s companion,
+ * which is at detekt's LargeClass ceiling (`config/detekt/detekt.yml`).
+ */
+const val BYE_FLUSH_DEADLINE_MS = 1_000L
+
+/**
  * One control-plane socket, framed per the rules above. Blocking I/O confined to [ioDispatcher]
  * (CLAUDE.md "Kotlin coroutines / Dispatchers.IO are appropriate"). Safe for one concurrent reader
  * and one concurrent writer (the read-loop + write-on-demand shape the session manager uses);
@@ -94,6 +107,37 @@ class ControlSocket internal constructor(
                 output.writeInt(bytes.size) // DataOutputStream.writeInt is big-endian (PROTOCOL §1)
                 output.write(bytes)
                 output.flush()
+            }
+        }
+
+    /**
+     * Phase 4A N2 (ADR-012 Amendment A6): a **courtesy** last frame — a `BYE` — then this socket is
+     * closed, whether or not the peer ever reads it. Returns within [deadlineMs], **whether or not the
+     * caller is cancelled**: a revocation's own `LinkLost(BYE)` starts the teardown that cancels it, and
+     * a `BYE` cut short there would leave even a peer that is reading with a bare close (it would then
+     * reconnect instead of ending). The deadline, not cancellation, is what bounds it; teardown joins it.
+     *
+     * A blocking socket write cannot be interrupted by coroutine cancellation, and `withTimeout` around
+     * one only returns once the write itself does — that is, once the peer reads. So the deadline is
+     * enforced the only way a stalled write actually ends: by closing the socket under it, with a
+     * [close] that never waits on the peer itself. The write runs as a child, the caller waits at most
+     * [deadlineMs] for it, and [close] runs in `finally` — on success and on the deadline alike — after
+     * which the child's write fails and the scope completes. The frame is
+     * best effort: `false` means it was not written in time (or at all), and nothing the caller does may
+     * depend on it.
+     */
+    suspend fun writeFinalFrameAndClose(
+        envelope: Envelope,
+        deadlineMs: Long,
+    ): Boolean =
+        withContext(NonCancellable) {
+            coroutineScope {
+                val write = async { runCatching { writeFrame(envelope) }.isSuccess }
+                try {
+                    withTimeoutOrNull(deadlineMs) { write.await() } ?: false
+                } finally {
+                    close()
+                }
             }
         }
 
@@ -152,7 +196,21 @@ class ControlSocket internal constructor(
             input.read(buffer, offset, length)
         }
 
+    /**
+     * Closes this socket **without ever waiting on the peer** (Phase 4A N2, ADR-012 Amendment A6).
+     *
+     * A TLS `close()` first writes a `close_notify`, and Conscrypt's engine socket writes it through the
+     * same transport write lock an application write holds — so with a write stalled by a peer that
+     * has stopped reading, `close()` itself blocked indefinitely (measured on Conscrypt 2.6.3: ≥3 s and
+     * counting, on accepted and dialled sockets alike, and it is what kept `shutdown()` and a revoked
+     * peer's session open). Shutting down the TCP output first takes no lock, queues a FIN after every
+     * byte already written, and fails a stalled write at once with `EPIPE`; the TLS close that follows
+     * then has nothing to wait for. The peer sees end-of-stream without a `close_notify`, which every
+     * reader here already treats as a close (Conscrypt measured: `read()` returns -1), and every
+     * protocol on these sockets is self-delimiting, so a truncation is detected above TLS regardless.
+     */
     override fun close() {
+        runCatching { socket.shutdownOutput() }
         runCatching { socket.close() }
     }
 

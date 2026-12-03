@@ -10,11 +10,11 @@ import Foundation
 // `protocol/vectors/` exists to catch. The `phase5` prefix keeps them distinguishable from the
 // earlier sets at every call site.
 
-/// Crockford base32, 26 characters — PROTOCOL's ULID shape for `queue_item_id`.
-private let phase5UlidAlphabet = Set("0123456789ABCDEFGHJKMNPQRSTVWXYZ")
-
+/// Crockford base32, 26 characters — PROTOCOL's ULID shape for `queue_item_id`. The same byte-exact
+/// ASCII rule as `ManifestId`/`TransferId` (`isAsciiCrockfordUlid`; Phase 4B P2): it used to be a
+/// `Set<Character>` of its own, which accepted U+212A KELVIN SIGN as `K` by canonical equivalence.
 func phase5IsUlid(_ value: String) -> Bool {
-    value.count == 26 && value.allSatisfy { phase5UlidAlphabet.contains($0) }
+    isAsciiCrockfordUlid(value)
 }
 
 /// Non-trapping `PeerId` construction for a value that arrives off the wire — `PeerId`'s own

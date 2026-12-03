@@ -19,6 +19,10 @@ enum HostileHosts {
     static func silentTcp(port: UInt16) throws -> Int32 {
         let fd = socket(AF_INET6, SOCK_STREAM, 0)
         guard fd >= 0 else { throw POSIXError(.EIO) }
+        // A write to a socket the listener has already ended must fail with EPIPE, never raise SIGPIPE
+        // and take the whole test process with it (Phase 4A N3).
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
         var address = sockaddr_in6()
         address.sin6_family = sa_family_t(AF_INET6)
         address.sin6_port = port.bigEndian
@@ -36,24 +40,36 @@ enum HostileHosts {
     }
 
     /// A TLS slow loris: a handshake-record header that promises 16 KiB, then one byte every
-    /// `intervalMs`, until closed. Every byte resets any per-read timeout, so only a deadline on the
+    /// `intervalMs`, until stopped. Every byte resets any per-read timeout, so only a deadline on the
     /// *whole* handshake ends it.
+    ///
+    /// **The descriptor outlives every write to it** (Phase 4A N3). `stop()` used to `close(fd)` while
+    /// the writer thread could still be between its stopped-check and its `write`, so the thread's next
+    /// byte went to whatever socket the next test had been given that descriptor number — a stray byte
+    /// inside a later test's TLS stream, under exactly the CPU load that stretches that window. Now
+    /// `stop()` wakes a blocked write with `shutdown` (which releases nothing), waits for the thread to
+    /// exit, and only then closes the descriptor — once, with nothing left that could write to it. The
+    /// thread itself never closes it, so `fd` stays valid for a test to read until `stop()`.
     final class Dribbler: @unchecked Sendable {
         let fd: Int32
         private let lock = NSLock()
         private var stopped = false
-        private(set) var bytesSent = 0
+        private var sent = 0
+        private let exited = DispatchSemaphore(value: 0)
 
         init(port: UInt16, intervalMs: UInt32 = 300) throws {
-            fd = try HostileHosts.silentTcp(port: port)
+            let fd = try HostileHosts.silentTcp(port: port)
+            self.fd = fd
             let header: [UInt8] = [0x16, 0x03, 0x01, 0x40, 0x00]
             _ = header.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
-            let thread = Thread { [weak self] in
-                while let self, !self.isStopped {
+            let thread = Thread { [self] in
+                defer { exited.signal() }
+                while !isStopped {
                     usleep(intervalMs * 1000)
+                    if isStopped { return }
                     var zero: UInt8 = 0
-                    if write(self.fd, &zero, 1) != 1 { return }
-                    self.lock.lock(); self.bytesSent += 1; self.lock.unlock()
+                    if write(fd, &zero, 1) != 1 { return }
+                    lock.lock(); sent += 1; lock.unlock()
                 }
             }
             thread.start()
@@ -64,8 +80,20 @@ enum HostileHosts {
             return stopped
         }
 
+        var bytesSent: Int {
+            lock.lock(); defer { lock.unlock() }
+            return sent
+        }
+
+        /// Returns once the writer has exited and the descriptor is closed. Idempotent.
         func stop() {
-            lock.lock(); stopped = true; lock.unlock()
+            lock.lock()
+            let first = !stopped
+            stopped = true
+            lock.unlock()
+            guard first else { return }
+            shutdown(fd, SHUT_RDWR) // wakes a blocked write; the descriptor stays open, so its number stays ours
+            exited.wait()
             close(fd)
         }
     }

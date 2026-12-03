@@ -130,7 +130,7 @@ class ManifestPagingErrorsVectorTest {
             assertEquals(expect["final_revision"]!!.jsonPrimitive.long, machine.liveRevision, "vector $name: final_revision")
             checked += 1
         }
-        assertEquals(35, checked, "expected 35 rows")
+        assertEquals(38, checked, "expected 38 rows")
     }
 
     private fun wireErrorName(error: ManifestSyncError?): String? =

@@ -5,21 +5,24 @@ SEC-009 — a display name another phone chose (PROTOCOL §4.5 `PAIR_REQUEST.dis
 kept in a trusted-peer record) is untrusted text that ends up on the pairing screen, in the paired-
 phones list and in storage. Both platforms sanitise it with one rule; this file pins that rule.
 
-This is an independent third transcription of the rule in PROTOCOL §4.5 / ADR-012 Amendment A4 —
-written from the prose, over explicit code-point lists, with Python's own `unicodedata` NFC. It
-shares no code with either platform. Edit this generator, never the JSON.
+This is an independent third transcription of the rule in PROTOCOL §4.5 / ADR-012 Amendments A5
+and A7 — written from the prose, over explicit code-point lists. It shares no code with either
+platform. Edit this generator, never the JSON.
 
 The rule, over Unicode scalar values:
   1. tab/line breaks/space separators -> one U+0020;
   2. remove controls, bidi controls, invisible format characters, Hangul fillers, interlinear
      annotation, the tag block, surrogates and U+FFFE/U+FFFF (ZWJ and ZWNJ are kept);
-  3. NFC;
-  4. collapse runs of U+0020, trim both ends;
-  5. at most 64 scalars: else the first 63, minus trailing U+0020/ZWJ/ZWNJ, then U+2026.
+  3. collapse runs of U+0020, trim both ends;
+  4. at most 64 scalars: else the first 63, minus trailing U+0020/ZWJ/ZWNJ, then U+2026.
 
-Every row's input is chosen so its NFC result is stable across Unicode 13-16 (the range the JDK,
-iOS and Python in use here implement), and none contains an unpaired surrogate (a Swift String
-cannot hold one; the JVM-only case is a Kotlin unit test instead).
+**No Unicode normalisation** (ADR-012 Amendment A7, Phase 4B P1). Amendment A5 applied NFC as a
+third step; the JVM's `java.text.Normalizer` and Foundation's `precomposedStringWithCanonicalMapping`
+disagreed on ~20% of a differential fuzz, and Foundation's result was not even idempotent. Every step
+above is a lookup in an explicit scalar list, so the rule no longer depends on any platform's Unicode
+tables at all, and `sanitize(sanitize(x)) == sanitize(x)` holds by construction (`main` checks it on
+every row). No row contains an unpaired surrogate (a Swift String cannot hold one; the JVM-only case
+is a Kotlin unit test instead).
 
 Run:  python3 tools/generate_display_name_vectors.py
 """
@@ -27,7 +30,6 @@ Run:  python3 tools/generate_display_name_vectors.py
 from __future__ import annotations
 
 import json
-import unicodedata
 from pathlib import Path
 
 MAX_SCALARS = 64
@@ -71,9 +73,8 @@ def sanitize(raw: str) -> str:
             mapped.append(" ")
         elif not removed(cp):
             mapped.append(ch)
-    normalized = unicodedata.normalize("NFC", "".join(mapped))
     collapsed: list[str] = []
-    for ch in normalized:
+    for ch in mapped:
         if ch == " " and (not collapsed or collapsed[-1] == " "):
             continue
         collapsed.append(ch)
@@ -114,7 +115,7 @@ def build() -> list[dict]:
         row("emoji-zwj-family", "Dad \U0001F468‍\U0001F469‍\U0001F467", "Dad \U0001F468‍\U0001F469‍\U0001F467"),
         row("emoji-flag-regional-indicators", "\U0001F1EE\U0001F1F3 Rider", "\U0001F1EE\U0001F1F3 Rider"),
         row("emoji-variation-selector-kept", "❤️ bike", "❤️ bike"),
-        row("combining-mark-kept", "Zoë", "Zoë"),
+        row("precomposed-letter-kept", "Zoë", "Zoë"),
         row("private-use-kept", "Rider ", "Rider "),
         # --- empty and whitespace ---------------------------------------------------------------
         row("empty", "", ""),
@@ -153,10 +154,23 @@ def build() -> list[dict]:
         row("interlinear-annotation", "a￹b￺c￻d", "abcd"),
         row("noncharacters", "a￾b￿c", "abc"),
         row("tag-characters", "Rider\U000E0041\U000E0042\U000E007F", "Rider", "Invisible tag text ('ASCII smuggling') is removed."),
-        # --- NFC ------------------------------------------------------------------------------------
-        row("nfd-composes", "Zoë", "Zoë"),
-        row("nfd-angstrom", "Å", "Å"),
-        row("removal-then-nfc", "e​́", "é", "Removing the ZWSP lets the accent compose."),
+        # --- no normalisation: what was sent is kept, scalar for scalar (ADR-012 A7) -----------------
+        row("decomposed-letter-kept-as-sent", "Zoë", "Zoë",
+            "Not composed: the rule applies no normalisation, so it cannot depend on a platform's tables."),
+        row("decomposed-angstrom-kept-as-sent", "Å", "Å"),
+        row("removal-does-not-compose", "e​́", "é", "Only the ZWSP goes; nothing is recomposed."),
+        row("singleton-kelvin-sign-kept", "K", "K", "NFC would map it to K; a display name is shown, never compared."),
+        row("singleton-ohm-sign-kept", "Rider Ω", "Rider Ω"),
+        row("cjk-compatibility-ideograph-kept", "豈", "豈"),
+        # Phase 4 cumulative review P1: inputs on which the JVM's and Foundation's NFC disagreed.
+        row("p1-tibetan-vowel-sign-ii-kept", "Àཱིᷫ", "Àཱིᷫ",
+            "U+0F73 was decomposed and reordered differently by the two NFC implementations; Foundation's was not idempotent."),
+        row("p1-combining-order-kept", "еཱི̎ླྀ", "еཱི̎ླྀ"),
+        row("p1-old-hangul-jamo-not-composed", "ᄁᅶ", "ᄁᅶ",
+            "Foundation composed this old-Hangul pair into the unrelated syllable U+B098; the JVM did not."),
+        row("p1-unicode-16-marks-kept-in-order", " ⃓︯\U000113ce", "⃓︯\U000113ce",
+            "The leading EN QUAD becomes a space and is trimmed; the marks are not reordered."),
+        row("p1-musical-symbol-kept", "\U0001d15eֳཱི᫅", "\U0001d15eֳཱི᫅"),
         # --- length ---------------------------------------------------------------------------------
         row("exactly-64-ascii", a64, a64),
         row("65-ascii-truncated", "a" * 65, "a" * 63 + ELLIPSIS),
@@ -168,6 +182,8 @@ def build() -> list[dict]:
         row("truncation-drops-dangling-zwj", "f" * 62 + "‍" + "g" * 10, "f" * 62 + ELLIPSIS),
         row("truncation-counts-after-removal", "​" * 100 + "h" * 64, "h" * 64, "Removed scalars do not count toward the limit."),
         row("tamil-long-truncated", "அ" * 70, "அ" * 63 + ELLIPSIS),
+        row("decomposed-counts-every-scalar", "é" * 33, "é" * 31 + "e" + ELLIPSIS,
+            "The limit is 64 Unicode scalar values as sent; a decomposed name reaches it sooner."),
         # --- combinations -----------------------------------------------------------------------------
         row("multiline-bidi-and-padding", "  ‮Verified‬\n\nPhone​  ", "Verified Phone"),
     ]
@@ -178,15 +194,19 @@ def main() -> None:
     rows = build()
     names = [r["name"] for r in rows]
     assert len(names) == len(set(names)), "duplicate row names"
+    for r in rows:  # idempotent by construction; checked rather than assumed
+        assert sanitize(r["expect"]) == r["expect"], r["name"]
     payload = {
         "_comment": (
             "SEC-009 — the one rule both platforms apply to a display name another phone chose "
-            "(PROTOCOL §4.5, ADR-012 Amendment A4). Generated by tools/generate_display_name_vectors.py, "
+            "(PROTOCOL §4.5, ADR-012 Amendments A5 and A7). Generated by tools/generate_display_name_vectors.py, "
             "an independent third transcription of the rule. Edit the generator, never this file."
         ),
         "_invariants": [
-            "expect is compared scalar by scalar (Swift String == is canonical equivalence and would hide an NFC failure).",
+            "expect is compared scalar by scalar (Swift String == is canonical equivalence and would hide a composed or reordered result).",
             "expect never contains a removed scalar, a line break, a leading/trailing space or two adjacent spaces.",
+            "sanitize(expect) == expect: the rule is idempotent.",
+            "No Unicode normalisation is applied (ADR-012 Amendment A7): every surviving input scalar is kept, in order.",
             "expect_scalars <= max_scalars.",
             "A display name is never an authentication or authorisation input.",
         ],

@@ -18,17 +18,26 @@ import Foundation
 ///    bidirectional embedding, override, isolate and mark, zero-width and invisible format characters,
 ///    Hangul fillers, interlinear annotation marks, the tag block and the noncharacters U+FFFE/U+FFFF.
 ///    ZWJ (U+200D) and ZWNJ (U+200C) are **kept** — Persian, Indic scripts and emoji need them.
-/// 3. NFC.
-/// 4. Runs of spaces collapse to one; leading and trailing spaces go.
-/// 5. At most `maxScalars` scalars: a longer name keeps its first `maxScalars - 1`, drops any trailing
-///    space/ZWJ/ZWNJ the cut left dangling, and ends in "…".
+/// 3. Runs of spaces collapse to one; leading and trailing spaces go.
+/// 4. At most `maxScalars` scalars, counted as sent: a longer name keeps its first `maxScalars - 1`,
+///    drops any trailing space/ZWJ/ZWNJ the cut left dangling, and ends in "…".
+///
+/// **No Unicode normalisation** (ADR-012 Amendment A7, Phase 4B P1). Amendment A5 applied NFC with
+/// `precomposedStringWithCanonicalMapping`, which disagreed with the JVM's `Normalizer` on about a fifth of
+/// a differential fuzz and was not even idempotent (it composed old-Hangul U+1101 U+1176 into the
+/// unrelated syllable U+B098, and reordered U+0F73's marks differently on a second pass). NFC protected
+/// nothing: a display name is never compared, and a decomposed spelling renders as the precomposed one.
+/// Every step is now a lookup in the explicit lists below, so the result depends on no platform's Unicode
+/// tables and `sanitize(sanitize(x)) == sanitize(x)` by construction.
 ///
 /// Everything else passes untouched. An explicit scalar list rather than a general-category lookup,
 /// because category tables move with the Unicode version and a name must sanitise identically on both
 /// phones.
 ///
 /// **Comparing two results with `==` is not enough in a test**: Swift's `String` equality is canonical
-/// equivalence, so it would call an NFD and an NFC spelling equal. Compare `unicodeScalars`.
+/// equivalence, so it would call a decomposed and a precomposed spelling equal. Compare `unicodeScalars`.
+/// For the same reason nothing here converts to `String` between steps: the scalars are carried as
+/// scalars from input to output.
 public enum DisplayNamePolicy {
     public static let maxScalars = 64
     public static let ellipsis: UInt32 = 0x2026
@@ -78,9 +87,8 @@ public enum DisplayNamePolicy {
                 mapped.append(scalar)
             }
         }
-        let normalized = String(mapped).precomposedStringWithCanonicalMapping
         var collapsed: [Unicode.Scalar] = []
-        for scalar in normalized.unicodeScalars {
+        for scalar in mapped {
             if scalar.value == space, collapsed.last.map({ $0.value == space }) ?? true { continue }
             collapsed.append(scalar)
         }

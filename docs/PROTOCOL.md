@@ -94,6 +94,20 @@ rule 1 of §2 obliges a receiver to tolerate. Before this bound, a few hundred n
 unauthenticated peer on the Wi-Fi exhausted the reader's stack and killed the app on both platforms
 (SEC-001).
 
+**What a sender emits is strict, and what a receiver tolerates beyond that is not part of the
+contract.** A sender writes RFC 8259 JSON in UTF-8: no byte-order mark, no duplicate keys, no trailing
+commas, no comments, no unquoted or non-finite literals, no lone surrogates, no raw control characters
+in a string. The two receivers' parsers (kotlinx.serialization on Android, Foundation's `JSONDecoder`
+on iOS) do **not** reject the same malformed inputs, and nothing may rely on either's leniency
+([ADR-006 Amendment A2](DECISIONS/ADR-006-json-control-encoding.md)): a duplicated key keeps its
+**last** value on Android and its **first** on iOS — including the envelope's `type`; Android accepts
+unquoted literals, `NaN`/`Infinity`, raw control characters, lone-surrogate escapes and a string
+`"v": "1"`; iOS accepts a UTF-8 byte-order mark, trailing commas and a `seq` of `1.0`. Each phone
+decodes a frame **once**, and its trust gate, pre-authentication allowlist and handler all read that
+one decoded envelope, so a frame cannot pass a check as one message and be acted on as another on the
+same phone; and no frame is ever forwarded to the other phone, so the two readings never meet. The
+`MAX_JSON_NESTING_DEPTH` scan holds against both parsers' leniencies (Phase 4B P3, measured).
+
 File bodies use a **separate TLS connection** so a large transfer cannot head-of-line-block a
 `PAUSE`. Its frames are binary, not JSON (§8.2).
 
@@ -151,6 +165,17 @@ characters `0-9a-f`, one byte each. Uppercase is refused, not normalised (one ca
 is every non-ASCII character, including the fullwidth forms `０-９`, `ａ-ｆ` and `Ａ-Ｆ` that Unicode's
 `Hex_Digit` property admits. This is not a new rule; iOS had been testing `Hex_Digit` and accepting
 what Android refused (SEC-011). `protocol/vectors/hex-identifiers/` pins it.
+
+**ULIDs mean ASCII too.** Every ULID a receiver validates — `manifest_id`, `transfer_id` (including
+`TRANSFER_OFFER`'s) and `queue_item_id` — is exactly **26** characters, each one of the 32 single-byte
+ASCII characters of uppercase Crockford base32, `0123456789ABCDEFGHJKMNPQRSTVWXYZ` (no `I`, `L`, `O`,
+`U`). Lowercase is refused, not normalised, and so is every non-ASCII character: the check is made on
+the value's bytes, before any case conversion or Unicode equivalence could fold a look-alike into the
+alphabet. That is not a new rule either — it is what both platforms' `Ulid.generate()` produce and what
+Android always checked — but iOS compared `Character`s, whose equality is canonical equivalence, and
+so accepted U+212A KELVIN SIGN as `K` (Phase 4B P2). `protocol/vectors/ulid-identifiers/` pins it.
+`session_id` and `msg_id` are ULID-shaped but neither platform validates their format; neither is an
+authority (the table above).
 
 Note that rule 1 and the sizing rules of §8.1 interact: a page is sized by its **encoded byte
 length**, never by field count, so an added field cannot silently push a page over the frame cap.
@@ -533,7 +558,7 @@ A                                                                  B
 - Pairing is offered only while this discovery session has authenticated nobody. Once a peer has passed the trust gate, the session belongs to that identity until it ends (§4.2).
 - **Explicit pairing mode.** A phone that already has a trusted-peer record offers pairing to an identity with no stored pin **only** while its user has explicitly opened pairing mode ("Pair a new phone"); otherwise that identity is answered `ERROR { code: "untrusted_peer", fatal: true }` after `HELLO` and closed. Pairing mode admits one pairing and closes when it succeeds or fails, on any authentication, on Cancel, after 120 s, and whenever discovery restarts. A phone with no trusted-peer record pairs exactly as above, with no extra step. Pairing mode never touches a stored pin: a known `peer_id` with a different key is still `pin_mismatch` ([ADR-030 Amendment A2](DECISIONS/ADR-030-unauthenticated-connection-admission.md)). Local behaviour; no wire change.
 - On failure — either user refuses, a `PAIR_*` frame's advertised identity contradicts the certificate, a frame is malformed, or the exporter is unavailable — **nothing is persisted**, both sides drop the code, and the connection is closed as a *deliberate* end (not a link loss), so §10's reconnect ladder cannot silently re-offer a pairing someone just refused. A peer that refuses sends `ERROR { code: "pairing_rejected", fatal: true }` first; the receiver surfaces the peer's `code` to its user **only** if it is one of §4.6's defined codes, and otherwise reports `pairing_rejected`. A remote peer must not be able to choose the text of a security message.
-- **`display_name` is untrusted text** ([ADR-012 Amendment A5](DECISIONS/ADR-012-spki-peer-identity.md), SEC-009). A receiver sanitises `PAIR_REQUEST.display_name` before it reaches the prompt, the trusted-peer record or a log line, and again when a stored record is read: line breaks, tabs and Unicode space separators become one space; C0/C1 controls, every bidirectional control, invisible format characters, Hangul fillers, interlinear annotation, the tag block and U+FFFE/U+FFFF are removed (ZWJ/ZWNJ are kept); the result is NFC, has single inner spaces and no leading/trailing space, and is at most **64 Unicode scalar values** (a longer name keeps 63 and ends in "…"). The rule is pinned by `vectors/display-name/`. The name is shown as *reported by the other phone* and is **never** an authentication, authorisation or pairing input; `HELLO.display_name` is not read by a receiver. Local behaviour; no wire change.
+- **`display_name` is untrusted text** ([ADR-012 Amendment A5](DECISIONS/ADR-012-spki-peer-identity.md), SEC-009). A receiver sanitises `PAIR_REQUEST.display_name` before it reaches the prompt, the trusted-peer record or a log line, and again when a stored record is read: line breaks, tabs and Unicode space separators become one space; C0/C1 controls, every bidirectional control, invisible format characters, Hangul fillers, interlinear annotation, the tag block and U+FFFE/U+FFFF are removed (ZWJ/ZWNJ are kept); the result has single inner spaces and no leading/trailing space, and is at most **64 Unicode scalar values** counted as received (a longer name keeps 63 and ends in "…"). **No Unicode normalisation is applied** ([ADR-012 Amendment A7](DECISIONS/ADR-012-spki-peer-identity.md)): every scalar that survives is kept, in order, so the result depends on no platform's Unicode tables and sanitising it again changes nothing. The rule is pinned by `vectors/display-name/`. The name is shown as *reported by the other phone* and is **never** an authentication, authorisation or pairing input; `HELLO.display_name` is not read by a receiver. Local behaviour; no wire change.
 - **Forgetting a trusted peer** ([ADR-012 Amendment A4](DECISIONS/ADR-012-spki-peer-identity.md), SEC-007) removes its record — the pin first, persisted second, a failed write reported to the user — and ends whatever it still holds: an authenticated connection with `BYE { reason: "user_ended" }` and a local deliberate end (its authentication generation, and with it every bulk token, retires), or — through the user-ended teardown — a reconnecting session it owns. A connection whose pin was decided before the forget is refused `untrusted_peer` at promotion. Afterwards that `peer_id` is an unknown identity: §4.5 pairing — with pairing mode if another record is stored — is the only way back, and writes a fresh pin only after both users confirm. Local behaviour; no wire change.
 - The **TLS exporter secret** binds the code to this specific TLS session and to both certificates. A man-in-the-middle terminates two distinct TLS sessions and therefore cannot produce matching codes on the two screens. This is what makes the confirmation a real check rather than theatre.
 
@@ -662,6 +687,17 @@ pin.* Nothing else is pinned.
 `BYE { reason }` is a clean teardown ⇒ `ENDING`, and suppresses the reconnect logic — a
 deliberate `BYE` must not trigger an automatic reconnect attempt. Reasons: `user_ended`,
 `app_backgrounded_out`, `duplicate_connection` (§4.2), `shutdown`.
+
+**A sent `BYE` is a courtesy, never a precondition** ([ADR-012 Amendment A6](DECISIONS/ADR-012-spki-peer-identity.md),
+Phase 4A N2). A peer that has stopped reading can postpone a write indefinitely, so the sender
+offers its own `BYE` for at most **1 s** (`BYE_FLUSH_DEADLINE_MS` / `byeFlushDeadlineMs`) — not cut short
+by the local teardown the `BYE` itself starts — and then closes the connection whether or not the frame was
+taken. A reading peer can also miss it when other frames are queued ahead of it (a manifest burst over a
+slow link); it then sees the close. When a trusted peer is revoked (SEC-007)
+its authority ends locally **before** the `BYE` is offered; nothing the local end does waits on the
+peer reading. A peer that never receives the `BYE` sees the connection close instead, and its own
+link-loss handling applies; against a revoked peer that reconnect is refused at the trust gate.
+No wire change: the frame, its fields and its reasons are unchanged.
 
 ---
 
@@ -1333,12 +1369,13 @@ entries still awaiting a `content_hash` contribute meaningfully.
 3. A page bearing an unexpected `manifest_id`, or a `manifest_revision` different from the one in `MANIFEST_BEGIN`, is `ERROR/manifest_sequence_error`.
 4. At `MANIFEST_END`, the receiver checks `page_count`, `total_entries`, `total_removed` **and** the digest against what it actually staged. Any mismatch ⇒ `ERROR/manifest_digest_mismatch`, staging discarded.
 5. **Atomic swap only on full validation.** Exactly as with file transfer (§8.2), nothing partial is ever promoted.
-6. `MANIFEST_PAGE_TIMEOUT` = 10 s between consecutive frames of an open synchronisation. On expiry: discard staging, `ERROR/manifest_incomplete`, and retry once after 2 s; a second failure surfaces "catalogue not synchronised" in the UI and leaves the previous manifest in force. The deadline is armed on every frame of an open synchronisation and released whenever it ends; on expiry the staging is freed and a late `MANIFEST_END` commits nothing ([ADR-013 Amendment A1](DECISIONS/ADR-013-paginated-manifest-sync.md)). The retry is not implemented; a fresh `MANIFEST_REQUEST` follows the next authentication.
+6. `MANIFEST_PAGE_TIMEOUT` = 10 s between consecutive frames of an open synchronisation. On expiry: discard staging, `ERROR/manifest_incomplete`, and retry once after 2 s; a second failure surfaces "catalogue not synchronised" in the UI and leaves the previous manifest in force. The deadline is armed when a synchronisation opens, re-armed **only by a frame that advances it** (a `MANIFEST_PAGE` that staged something) — never by a frame that changes nothing, such as a `MANIFEST_ABORT` naming another `manifest_id` — and released whenever it ends; on expiry the staging is freed and a late `MANIFEST_END` commits nothing ([ADR-013 Amendments A1 and A2](DECISIONS/ADR-013-paginated-manifest-sync.md)). **As implemented, neither the `ERROR` frame nor the retry is sent**: the receiver ends the synchronisation locally and a fresh `MANIFEST_REQUEST` follows the next authentication. The same holds for every receiver-side failure in rules 2–4 and 11 — the `manifest_*` error codes above describe the outcome and are not currently emitted on the wire. Tracked as a reliability gap (STATUS §4 problem 157), not a security one: no partial state is ever promoted either way.
 7. Control-plane loss mid-synchronisation ⇒ staging discarded. Manifest sync restarts from a fresh `MANIFEST_REQUEST` after reconciliation (§10). Staging is in-memory and session-scoped; it is never written to disk.
 8. At most **one** synchronisation is open per direction. A `MANIFEST_BEGIN` arriving while one is open implicitly aborts the open one (staging discarded) and starts the new one.
 9. `MANIFEST_ABORT { manifest_id, reason }` is valid from the sender at any time — the receiver discards staging silently and keeps the previous manifest. Reasons: `library_changed`, `page_oversize`, `cancelled`, `internal`.
 10. Restarting is always safe and always from the beginning. There is no partial-manifest resume in V1, and `manifest_id` being fresh per attempt is what makes a restart unambiguous.
-11. **Staging is bounded as it fills** ([ADR-013 Amendment A1](DECISIONS/ADR-013-paginated-manifest-sync.md), SEC-012). A page that would stage more entries than `total_entries`, more removals than `total_removed`, or that arrives after as many pages as items were announced, is `ERROR/manifest_sequence_error` on arrival — not at `MANIFEST_END`. A receiver stages at most **50 000** announced items (`total_entries + total_removed`, refused at `MANIFEST_BEGIN`) and at most **32 MiB** of staged cost (64 bytes per item plus the UTF-8 length of its strings). Exceeding either aborts with the local reason `manifest_resource_limit`, which is never sent; the previous manifest stays in force. Pinned by `vectors/manifest-paging-errors/`.
+11. **Staging is bounded as it fills** ([ADR-013 Amendments A1 and A2](DECISIONS/ADR-013-paginated-manifest-sync.md), SEC-012). A page that carries no entry and no removal, that would stage more entries than `total_entries` or more removals than `total_removed`, or that arrives after as many pages as items were announced, is `ERROR/manifest_sequence_error` on arrival — not at `MANIFEST_END`. (A sender never emits an empty page: it closes a page only when the next entry would not fit, and a manifest with nothing to send has `page_count: 0`.) A receiver stages at most **50 000** announced items (`total_entries + total_removed`, refused at `MANIFEST_BEGIN`) and at most **32 MiB** of staged cost (64 bytes per item plus the UTF-8 length of its strings). The staged cost is an accounting of metadata, **not** a measure of process memory; what it bounds in memory is recorded in ADR-013 Amendment A2. Exceeding either aborts with the local reason `manifest_resource_limit`, which is never sent; the previous manifest stays in force. Pinned by `vectors/manifest-paging-errors/`.
+12. **A synchronisation has 300 s in all** (`MANIFEST_SYNC_TIMEOUT`, [ADR-013 Amendment A2](DECISIONS/ADR-013-paginated-manifest-sync.md), Phase 4A P4), from the `MANIFEST_BEGIN` that opened it, never re-armed. Rule 6 alone bounds the gap between frames, not their number: one item every 9.9 s kept a 50 000-item synchronisation open for ≈139 h. A sender builds its pages first and sends them back to back, so the largest manifest a receiver will stage needs about 4.5 min even at a sustained 1 Mbit/s. On expiry the receiver behaves exactly as for rule 6.
 
 **Deltas respect the same limits.** A delta is paginated by exactly the same rules; a
 1 000-track library edit produces multiple `MANIFEST_PAGE` frames, not one oversized one. A
@@ -1504,6 +1541,9 @@ incompatibility a laptop-side test failure instead of a roadside mystery
 |---|---|
 | `envelope/*.json` | encode/decode round-trip, unknown-field tolerance, unknown-type tolerance, oversize rejection (262 144 + 1), malformed rejection, and `MAX_JSON_NESTING_DEPTH` (§1): the deepest real frame accepted, arrays and objects at the limit accepted and one past it refused, the limit applied to an unknown envelope field, brackets inside strings and an escaped backslash before a closing quote, 100 000 / 40 000 / unbalanced-200 000 nesting refused without a crash, and a UTF-16 body refused, including one that hides 501 levels behind U+5C22 |
 | `hex-identifiers/*.json` | every hex identifier kind (§2's "hexadecimal means ASCII"): canonical, boundary, uppercase, length, fullwidth digit / lowercase / uppercase, Arabic-Indic digit and combining-mark values ⇒ valid or not |
+| `ulid-identifiers/*.json` | every ULID identifier kind (§2's "ULIDs mean ASCII too": `manifest_id`, `transfer_id`, `queue_item_id`, and `TRANSFER_OFFER`'s `transfer_id` through the codec): canonical and boundary values ⇒ valid; lowercase, I/L/O/U, wrong length, trailing LF, CRLF, fullwidth, look-alike, combining-mark, NUL, space and U+212A KELVIN SIGN values ⇒ refused |
+| `display-name/*.json` | §4.5's display-name rule ([ADR-012 Amendments A5 and A7](DECISIONS/ADR-012-spki-peer-identity.md)): raw name ⇒ sanitised name, compared scalar by scalar — removals, space mapping, collapse and trim, the 64-scalar limit, and no Unicode normalisation |
+| `transfer-admission/*.json` | §8.2's local admission of an offered file and the receive byte budget ([ADR-023 Amendment A8](DECISIONS/ADR-023-bulk-transfer-session-binding.md)) |
 | `connection-admission/*.json` | ADR-030's local admission rules, step by step: §4.5's pairing rate limit (sliding window, a refusal not recorded, independent addresses, eviction when full), the unauthenticated-connection bound (8 total, 2 per address, release), the pre-authentication frame budget (16), explicit pairing mode's permission and window (ADR-030 Amendment A2), and which refused handshakes reach the user's screen (ADR-012 Amendment A3). Not wire messages — pinned because both phones must refuse, and alert, exactly the same things |
 | `clock/*.json` | given 11 `(t1,t2,t3,t4)` samples with injected outliers ⇒ expected offset/rtt/jitter |
 | `drift/*.json` | ARCHITECTURE §7.3's ladder as `(state, drift, route_state) -> (action, state)`: the 24/25/119/120/121/1999/2000/2001 boundaries in both signs, plus whole series where hysteresis, the 3-seeks-in-60 s budget and route-transition suspension become visible at all |

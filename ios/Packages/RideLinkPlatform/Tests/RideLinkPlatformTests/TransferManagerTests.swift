@@ -657,7 +657,7 @@ final class TransferManagerTests: XCTestCase {
     /// token bytes exactly like a real provider would, without validating them — this harness is
     /// testing the *requester*'s (`fetch`) framing validation, not the provider's authorization.
     private static func writeRawFrames(_ listener: ControlListener, _ frames: [(UInt32, [UInt8])]) async throws {
-        let socket = try await listener.accept()
+        let socket = try await listener.accept(timeoutMs: 10_000) // bounded: Phase 4A N3
         var tokenBytes: [UInt8] = []
         while tokenBytes.count < 32 {
             guard let chunk = await socket.readRawBytes(maxLength: 32 - tokenBytes.count) else { break }

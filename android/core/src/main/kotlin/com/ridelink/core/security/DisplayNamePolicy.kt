@@ -1,7 +1,5 @@
 package com.ridelink.core.security
 
-import java.text.Normalizer
-
 /**
  * SEC-009: what this phone does with a display name **another phone chose** — PROTOCOL §4.5's
  * `PAIR_REQUEST.display_name` and the copy of it kept in a trusted-peer record. Pure and mirrored
@@ -22,19 +20,26 @@ import java.text.Normalizer
  *    and invisible format characters, Hangul fillers, interlinear annotation marks, the Unicode tag
  *    block, unpaired surrogates and the noncharacters U+FFFE/U+FFFF. ZWJ (U+200D) and ZWNJ (U+200C)
  *    are **kept**: Persian, Indic scripts and emoji sequences need them.
- * 3. **NFC**, so a precomposed and a decomposed spelling of the same name are one name and one length.
- * 4. **Runs of spaces collapse to one, and leading/trailing spaces go.**
- * 5. **At most [MAX_SCALARS] scalars.** A longer name keeps its first `MAX_SCALARS - 1` scalars, drops
- *    any trailing space/ZWJ/ZWNJ that cut left dangling, and ends in "…" so the user can see it was
- *    cut. 64 scalars is at most 256 bytes of UTF-8 in storage and in a log line.
+ * 3. **Runs of spaces collapse to one, and leading/trailing spaces go.**
+ * 4. **At most [MAX_SCALARS] scalars**, counted as sent. A longer name keeps its first
+ *    `MAX_SCALARS - 1` scalars, drops any trailing space/ZWJ/ZWNJ that cut left dangling, and ends in
+ *    "…" so the user can see it was cut. 64 scalars is at most 256 bytes of UTF-8 in storage and in a
+ *    log line.
+ *
+ * **No Unicode normalisation** (ADR-012 Amendment A7, Phase 4B P1). Amendment A5 applied NFC between
+ * steps 2 and 3; `java.text.Normalizer` and Foundation's NFC disagreed on about a fifth of a
+ * differential fuzz and Foundation's was not idempotent, while NFC protected nothing — a display name is
+ * never compared, and a decomposed spelling renders as the precomposed one. Every step is now a lookup in
+ * the explicit lists below, so the result depends on no platform's Unicode tables and
+ * `sanitize(sanitize(x)) == sanitize(x)` by construction.
  *
  * Everything else — every script, emoji, combining marks, private use — passes untouched: a name
  * written in Tamil, Arabic or Japanese is as legitimate as one in English. A name that becomes empty
  * is returned empty and the caller shows its own neutral fallback.
  *
  * The rule is an **explicit** scalar list rather than a Unicode general-category lookup on purpose:
- * category tables move with the Unicode version, which differs between the JDK, iOS and Python, and a
- * name must sanitise identically on both phones.
+ * category (and normalisation) tables move with the Unicode version, which differs between the JDK,
+ * Android's ICU, iOS and Python, and a name must sanitise identically on both phones.
  */
 @Suppress("MagicNumber") // the code points *are* the rule; each range is named where it is listed
 object DisplayNamePolicy {
@@ -84,9 +89,8 @@ object DisplayNamePolicy {
                 else -> mapped.appendCodePoint(scalar)
             }
         }
-        val normalized = Normalizer.normalize(mapped, Normalizer.Form.NFC)
-        val collapsed = ArrayList<Int>(normalized.length)
-        normalized.codePoints().forEach { scalar ->
+        val collapsed = ArrayList<Int>(mapped.length)
+        mapped.codePoints().forEach { scalar ->
             if (scalar == SPACE && (collapsed.isEmpty() || collapsed.last() == SPACE)) return@forEach
             collapsed.add(scalar)
         }

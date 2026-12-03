@@ -111,3 +111,44 @@ peer built from this repository is affected (PROTOCOL §2 rule 4a). Fourteen row
 both platforms;
 `JsonNestingDepthTest` (Android, 256 KiB thread) and `JSONNestingDepthTests` (iOS, 512 KiB thread)
 pin that the attack is refused on a small stack, and each was shown to fail with its defence removed.
+
+## Amendment A2 — 1 December 2026 — the two JSON parsers disagree on malformed input, and that is recorded, not redesigned (Phase 4B P3)
+
+**Context.** The Phase 4 cumulative security review ran 85 adversarial frames through both real
+`EnvelopeCodec`s. Phase 4B re-ran them on the current tree: 56 decode identically, 29 differ, all of
+them malformed JSON:
+
+| Input | Android (kotlinx.serialization, `isLenient = false`) | iOS (Foundation `JSONDecoder`) |
+|---|---|---|
+| Duplicate key, including the envelope's `type` | keeps the **last** value | keeps the **first** value |
+| Unquoted literal, `NaN`, `Infinity`, `+5`, `0005`, `0x1p3`, `1d`, `1e999`, `1//c`, `1/*c*/`, fullwidth or Arabic-Indic digits | accepted as a literal | `malformed_frame` |
+| Raw NUL, tab or line feed inside a string; lone or reversed surrogate escapes; invalid or CESU-8 UTF-8 (read as U+FFFD) | accepted | `malformed_frame` |
+| `"v": "1"` (string) | accepted | `malformed_frame` |
+| UTF-8 byte-order mark; trailing comma in an object or array; `"seq": 1.0` | `malformed_frame` | accepted |
+
+**Decision.** No parser is replaced and no leniency is switched off in this batch. Instead:
+
+1. **The contract is the sender's.** A sender emits strict RFC 8259 JSON in UTF-8, which both
+   platforms' encoders already do; what a receiver tolerates beyond that is not part of the protocol
+   and nothing may depend on it (PROTOCOL §1).
+2. **Within one phone there is one reading.** Each platform has exactly one wire-JSON entry point
+   (`Framing` → `EnvelopeCodec.decode`), and the trust gate, the pre-authentication allowlist, the
+   generation gate and every handler read that one decoded `Envelope`. A frame therefore cannot be
+   admitted as one message and acted on as another on the same phone — the "parser differential"
+   attacks need two parsers on one path. Verified by source inspection: the only other JSON parse on
+   either platform reads the local trusted-peer file.
+3. **Across the two phones the readings never meet.** RideLink has exactly two parties and forwards no
+   frame, so a peer that crafts a duplicate-key frame chooses what the receiver sees — which it can do
+   anyway by sending the frame it wants. No authorisation is decided by one phone on the strength of
+   the other phone's parse.
+4. **SEC-001 holds against both parsers' leniencies.** Every depth row is identical on both platforms
+   (16 accepted; 17, 5 000 and 100 000 refused, also behind a BOM, UTF-16, overlong UTF-8 and stray
+   closers), and eight further probes aimed at Android's unquoted-literal acceptance — a literal ending in
+   a backslash or a quote, an unquoted key containing `\"`, comment-like and single-quoted literals, each
+   followed by 4 000 levels — all returned `malformed_frame` on a 256 KiB stack without recursing.
+5. **A display name is the one place a lenient string reaches a user**, and `DisplayNamePolicy` removes
+   controls and surrogates whatever the parser let through (ADR-012 Amendments A5 and A7).
+
+**Residual.** If RideLink ever relays a frame, signs one, or lets a third party observe a decision made
+on the other phone's reading, this amendment no longer covers it and a strict-parse decision is needed
+first. A future strict mode would be a parser change on both platforms and is out of scope here.

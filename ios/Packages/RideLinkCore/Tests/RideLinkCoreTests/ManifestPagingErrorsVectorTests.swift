@@ -8,7 +8,7 @@ import XCTest
 /// The mirror is `com.ridelink.core.manifest.ManifestPagingErrorsVectorTest`, running the **same
 /// file**.
 final class ManifestPagingErrorsVectorTests: XCTestCase {
-    private let expectedRowCount = 35
+    private let expectedRowCount = 38
     /// SEC-012: the file's own filler, so a filler entry's staged cost is the generator's exactly.
     private var filler: [String: Any] = [:]
 

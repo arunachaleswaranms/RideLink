@@ -92,7 +92,8 @@ public enum ManifestSyncEvent: Sendable, Equatable {
         digest: String
     )
     case abort(manifestId: ManifestId, reason: String)
-    /// PROTOCOL §8.1 rule 6: 10 s between consecutive frames of an open synchronisation.
+    /// PROTOCOL §8.1 rule 6 (10 s without a frame that advances the open synchronisation) or rule 12
+    /// (300 s since it opened) expired — see `ManifestSyncDeadlines`.
     case timeout
     /// PROTOCOL §8.1 rule 7: staging is in-memory/session-scoped, never persisted.
     case controlLinkLost
@@ -146,11 +147,26 @@ public struct ManifestSyncState: Sendable, Equatable {
 /// Pure, mirrored per PROTOCOL §8.1 — pinned by `protocol/vectors/manifest-paging-errors/`
 /// (ADR-013's rule 5: nothing partial is ever promoted). The Kotlin mirror is
 /// `com.ridelink.core.manifest.ManifestSyncStateMachine`.
+///
+/// **Staging grows in place** (Phase 4A P4, ADR-013 Amendment A2). The reducer used to copy the open
+/// synchronisation out of a state its caller was still holding, so every `append` had to copy the
+/// whole staged array first: 50 000 staged entries followed by one cheap frame after another cost
+/// O(n) each — measured at 113.9 s of CPU for one hostile synchronisation. `apply(_:to:)` with an
+/// `inout` state takes the open synchronisation **out** of the state before touching it, so its arrays
+/// are uniquely referenced and grow in place. A caller that keeps the state in a stored property must
+/// use that form (`ManifestSync.apply(event, to: &syncState)`); the value-returning form below remains
+/// for the shared vectors, where one copy per event costs nothing.
 public enum ManifestSync {
     public static func apply(
         _ event: ManifestSyncEvent,
         to state: ManifestSyncState
     ) -> (state: ManifestSyncState, result: ManifestSyncStepResult) {
+        var next = state
+        let result = apply(event, to: &next)
+        return (next, result)
+    }
+
+    public static func apply(_ event: ManifestSyncEvent, to state: inout ManifestSyncState) -> ManifestSyncStepResult {
         switch event {
         case .begin(let manifestId, let kind, let manifestRevision, let baseRevision, let totalEntries, let totalRemoved):
             return applyBegin(
@@ -160,7 +176,7 @@ public enum ManifestSync {
                 baseRevision: baseRevision,
                 totalEntries: totalEntries,
                 totalRemoved: totalRemoved,
-                state: state
+                state: &state
             )
         case .page(let manifestId, let manifestRevision, let pageIndex, let entries, let removed):
             return applyPage(
@@ -169,7 +185,7 @@ public enum ManifestSync {
                 pageIndex: pageIndex,
                 entries: entries,
                 removed: removed,
-                state: state
+                state: &state
             )
         case .end(let manifestId, let manifestRevision, let pageCount, let totalEntries, let totalRemoved, let digest):
             return applyEnd(
@@ -179,20 +195,18 @@ public enum ManifestSync {
                 totalEntries: totalEntries,
                 totalRemoved: totalRemoved,
                 digest: digest,
-                state: state
+                state: &state
             )
         case .abort(let manifestId, _):
-            var next = state
-            if next.open?.manifestId == manifestId { next.open = nil }
+            if state.open?.manifestId == manifestId { state.open = nil }
             // An abort for an id that isn't the open one is simply ignored (stale).
-            return (next, .continue)
+            return .continue
         case .timeout:
-            guard state.open != nil else { return (state, .continue) }
-            return abortAndReturn(.incomplete, state: state)
+            guard state.open != nil else { return .continue }
+            return abort(.incomplete, &state)
         case .controlLinkLost:
-            var next = state
-            next.open = nil
-            return (next, .continue)
+            state.open = nil
+            return .continue
         }
     }
 
@@ -203,26 +217,25 @@ public enum ManifestSync {
         baseRevision: Int64?,
         totalEntries: Int,
         totalRemoved: Int,
-        state: ManifestSyncState
-    ) -> (ManifestSyncState, ManifestSyncStepResult) {
-        var next = state
+        state: inout ManifestSyncState
+    ) -> ManifestSyncStepResult {
         // Rule 8: a new Begin implicitly aborts any open sync — not itself an error for the new one.
-        next.open = nil
+        state.open = nil
         // SEC-012, rule 11: refused before anything is staged — the announcement alone is too large.
         if Int64(totalEntries) + Int64(totalRemoved) > state.limits.maxItems {
-            return (next, .aborted(reason: .resourceLimit))
+            return .aborted(reason: .resourceLimit)
         }
         if kind == .delta, baseRevision != state.liveRevision {
-            return (next, .aborted(reason: .sequenceError))
+            return .aborted(reason: .sequenceError)
         }
-        next.open = OpenManifestSync(
+        state.open = OpenManifestSync(
             manifestId: manifestId,
             kind: kind,
             revision: manifestRevision,
             totalEntries: totalEntries,
             totalRemoved: totalRemoved
         )
-        return (next, .continue)
+        return .continue
     }
 
     private static func applyPage(
@@ -231,40 +244,51 @@ public enum ManifestSync {
         pageIndex: Int,
         entries: [ManifestEntry],
         removed: [ContentHash],
-        state: ManifestSyncState
-    ) -> (ManifestSyncState, ManifestSyncStepResult) {
-        guard var sync = state.open else { return abortAndReturn(.sequenceError, state: state) }
+        state: inout ManifestSyncState
+    ) -> ManifestSyncStepResult {
+        // Taken out of the state before anything else: from here `sync` holds the only reference to the
+        // staged arrays, so the appends below extend them in place rather than copying them. Every
+        // refusal below therefore leaves the state with nothing open — and the staging released —
+        // which is exactly what an abort means.
+        guard var sync = state.open else { return abort(.sequenceError, &state) }
+        state.open = nil
         if manifestId != sync.manifestId || manifestRevision != sync.revision {
-            return abortAndReturn(.sequenceError, state: state)
+            return .aborted(reason: .sequenceError)
         }
         if pageIndex != sync.expectedPage {
-            return abortAndReturn(.sequenceError, state: state)
+            return .aborted(reason: .sequenceError)
         }
         if sync.kind == .full, !removed.isEmpty {
-            return abortAndReturn(.sequenceError, state: state)
+            return .aborted(reason: .sequenceError)
         }
-        // SEC-012, rule 11: the announced totals are enforced **as pages arrive**. Every legitimate
-        // page carries at least one item, so N items take at most N pages; and nothing beyond the
-        // announced counts is ever staged.
+        // Phase 4A P4, rule 11: a page carries at least one item. A sender closes a page only when the
+        // next entry would not fit (PROTOCOL §8.1 "Page sizing"), and an empty library is sent as no
+        // pages at all — so an empty page is never legitimate, and accepting it let a peer hold a
+        // synchronisation open, and the CPU busy, with frames that staged nothing.
+        if entries.isEmpty, removed.isEmpty {
+            return .aborted(reason: .sequenceError)
+        }
+        // SEC-012, rule 11: the announced totals are enforced **as pages arrive**, and nothing beyond
+        // the announced counts is ever staged. (With empty pages refused, N items take at most N pages
+        // by construction; the check below keeps that bound explicit.)
         if Int64(sync.expectedPage) >= Int64(sync.totalEntries) + Int64(sync.totalRemoved) {
-            return abortAndReturn(.sequenceError, state: state)
+            return .aborted(reason: .sequenceError)
         }
         if sync.stagedEntries.count + entries.count > sync.totalEntries ||
             sync.stagedRemoved.count + removed.count > sync.totalRemoved {
-            return abortAndReturn(.sequenceError, state: state)
+            return .aborted(reason: .sequenceError)
         }
         let pageCost = entries.reduce(Int64(0)) { $0 + ManifestStagingLimits.stagedCost($1) }
             + removed.reduce(Int64(0)) { $0 + ManifestStagingLimits.stagedCost($1) }
         if sync.stagedBytes + pageCost > state.limits.maxStagedBytes {
-            return abortAndReturn(.resourceLimit, state: state)
+            return .aborted(reason: .resourceLimit)
         }
         sync.stagedEntries.append(contentsOf: entries)
         sync.stagedRemoved.append(contentsOf: removed)
         sync.stagedBytes += pageCost
         sync.expectedPage += 1
-        var next = state
-        next.open = sync
-        return (next, .continue)
+        state.open = sync
+        return .continue
     }
 
     private static func applyEnd(
@@ -274,35 +298,76 @@ public enum ManifestSync {
         totalEntries: Int,
         totalRemoved: Int,
         digest: String,
-        state: ManifestSyncState
-    ) -> (ManifestSyncState, ManifestSyncStepResult) {
-        guard let sync = state.open else { return abortAndReturn(.sequenceError, state: state) }
+        state: inout ManifestSyncState
+    ) -> ManifestSyncStepResult {
+        guard let sync = state.open else { return abort(.sequenceError, &state) }
+        // Whatever follows, this synchronisation ends here: committed, or aborted with its staging released.
+        state.open = nil
         if manifestId != sync.manifestId || manifestRevision != sync.revision {
-            return abortAndReturn(.sequenceError, state: state)
+            return .aborted(reason: .sequenceError)
         }
         if pageCount != sync.expectedPage {
-            return abortAndReturn(.sequenceError, state: state)
+            return .aborted(reason: .sequenceError)
         }
         if totalEntries != sync.totalEntries || totalRemoved != sync.totalRemoved ||
             sync.stagedEntries.count != sync.totalEntries || sync.stagedRemoved.count != sync.totalRemoved {
-            return abortAndReturn(.sequenceError, state: state)
+            return .aborted(reason: .sequenceError)
         }
         let expectedDigest = ManifestPaging.digest(entries: sync.stagedEntries, removed: sync.stagedRemoved)
         if digest != expectedDigest {
-            return abortAndReturn(.digestMismatch, state: state)
+            return .aborted(reason: .digestMismatch)
         }
-        var next = state
-        next.liveRevision = sync.revision
-        next.open = nil
-        return (next, .committed(revision: sync.revision, entries: sync.stagedEntries, removed: sync.stagedRemoved))
+        state.liveRevision = sync.revision
+        return .committed(revision: sync.revision, entries: sync.stagedEntries, removed: sync.stagedRemoved)
     }
 
-    private static func abortAndReturn(
-        _ reason: ManifestSyncError,
-        state: ManifestSyncState
-    ) -> (ManifestSyncState, ManifestSyncStepResult) {
-        var next = state
-        next.open = nil
-        return (next, .aborted(reason: reason))
+    private static func abort(_ reason: ManifestSyncError, _ state: inout ManifestSyncState) -> ManifestSyncStepResult {
+        state.open = nil
+        return .aborted(reason: reason)
+    }
+}
+
+/// Phase 4A P4 (PROTOCOL §8.1 rules 6 and 12, ADR-013 Amendment A2): what one applied event does to
+/// an open synchronisation's two deadlines. The coordinator owns the timers; this owns the decision.
+public enum ManifestSyncDeadlineEffect: Sendable, Equatable {
+    /// Nothing is open: cancel both timers.
+    case cancel
+    /// A synchronisation opened: arm rule 6's per-frame timer **and** rule 12's whole-synchronisation timer.
+    case opened
+    /// A page was staged: re-arm rule 6's per-frame timer. Rule 12's timer is never re-armed.
+    case advanced
+    /// The open synchronisation did not move — an abort naming some other manifest, for instance. Neither
+    /// timer moves, so a frame that advances nothing can never keep a synchronisation open.
+    case unchanged
+}
+
+/// Phase 4A P4: the two bounds on an open manifest synchronisation, and the pure table that says which
+/// event moves which. Mirrors Android's `ManifestSyncDeadlines`.
+///
+/// - Rule 6, `pageTimeoutMs`: 10 s between consecutive frames **that advance it** (a `MANIFEST_BEGIN` that
+///   opened it, a `MANIFEST_PAGE` that staged something).
+/// - Rule 12, `syncTimeoutMs`: 300 s for the whole synchronisation, from the `MANIFEST_BEGIN` that opened
+///   it, never re-armed. Rule 6 alone let a peer drip one-item pages 9.9 s apart for as many pages as it
+///   announced items — ≈139 h for 50 000. A sender builds its pages before sending and sends them back to
+///   back (PROTOCOL §8.1), so the largest manifest this phone will stage (32 MiB of staged cost) needs
+///   about 4.5 min even at a sustained 1 Mbit/s; 300 s never ends a working link's synchronisation.
+public enum ManifestSyncDeadlines {
+    public static let pageTimeoutMs: Int64 = 10_000
+    public static let syncTimeoutMs: Int64 = 300_000
+
+    public static func effect(
+        of event: ManifestSyncEvent,
+        result: ManifestSyncStepResult,
+        syncOpen: Bool
+    ) -> ManifestSyncDeadlineEffect {
+        guard syncOpen else { return .cancel }
+        // Every refusal closes the synchronisation, so an open one after a non-`continue` result cannot
+        // happen; were it to, nothing advanced.
+        guard result == .continue else { return .unchanged }
+        switch event {
+        case .begin: return .opened
+        case .page: return .advanced
+        case .end, .abort, .timeout, .controlLinkLost: return .unchanged
+        }
     }
 }

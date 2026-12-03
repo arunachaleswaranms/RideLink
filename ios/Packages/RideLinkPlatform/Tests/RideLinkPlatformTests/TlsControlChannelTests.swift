@@ -41,7 +41,7 @@ final class TlsControlChannelTests: XCTestCase {
     ) async throws {
         let listener = try await TestTlsSupport.channel(serverIdentity).bind()
         defer { listener.close() }
-        async let accepted = listener.accept()
+        async let accepted = listener.accept(timeoutMs: 10_000) // bounded: Phase 4A N3
         let client = try await TestTlsSupport.channel(clientIdentity).connect(host: "127.0.0.1", port: listener.localPort)
         let server = try await accepted
         defer { server.close(); client.close() }

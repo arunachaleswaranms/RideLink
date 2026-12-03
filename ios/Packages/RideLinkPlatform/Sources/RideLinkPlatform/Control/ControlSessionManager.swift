@@ -114,6 +114,10 @@ public enum ControlEvent: Sendable {
 /// It knows nothing about TLS. The `channel` it is given decides how bytes are protected, and the
 /// only channel a shipped build can construct is `TlsControlChannel`.
 public actor ControlSessionManager {
+    /// Phase 4A N2 (ADR-012 Amendment A6, PROTOCOL §4.6): the longest a closing `BYE` may wait to be sent
+    /// before the connection is closed under it. Mirrors Android's `BYE_FLUSH_DEADLINE_MS`. A peer that is
+    /// reading takes it at once unless other sends are queued ahead of it; then it may see a close instead.
+    static let byeFlushDeadlineMs: Int64 = 1_000
     private static let keepaliveIntervalNs: UInt64 = 2_000_000_000 // PROTOCOL §1
     private static let keepaliveLostThresholdUs: Int64 = 6_000_000 // PROTOCOL §1
     private static let pingTimeoutMs: Int64 = 3_000
@@ -1629,8 +1633,16 @@ public actor ControlSessionManager {
         await endConnection(socket, reason: .userEnded)
     }
 
-    private func endConnection(_ socket: ControlConnection, reason: LinkLossReason) async {
-        guard activeSocket === socket else { return }
+    /// Ends `socket`'s connection if it is still the surviving one, and reports whether it did.
+    ///
+    /// `closeSocket: false` is SEC-007's revocation alone (Phase 4A N2, ADR-012 Amendment A6): every
+    /// authority the connection held ends here exactly as below, but the connection stays open for the
+    /// caller's bounded courtesy `BYE` (`ControlConnection.writeFinalFrameAndClose`), which closes it.
+    /// From this return on, everything read from it fails the generation gate or `handleFrame`'s
+    /// `socket !== activeSocket` check and is dropped unanswered.
+    @discardableResult
+    private func endConnection(_ socket: ControlConnection, reason: LinkLossReason, closeSocket: Bool = true) async -> Bool {
+        guard activeSocket === socket else { return false }
         activeSocket = nil
         activeIdentity = nil
         activeIsPairing = false
@@ -1655,7 +1667,7 @@ public actor ControlSessionManager {
         if endsAPairing { endPairingMode() }
         keepaliveTask?.cancel()
         clockSyncTask?.cancel()
-        socket.close()
+        if closeSocket { socket.close() }
         failAllPendingPings(with: ControlTransportError.notReady)
 
         switch reason {
@@ -1668,6 +1680,7 @@ public actor ControlSessionManager {
         case .duplicateConnection, .userEnded:
             break
         }
+        return true
     }
 
     private func keepaliveLoop(socket: ControlConnection) async {
@@ -1879,14 +1892,19 @@ public actor ControlSessionManager {
         case nothing
     }
 
-    /// SEC-007's revocation (ADR-012 Amendment A4), called **after** the user's forget removed the pin
-    /// from the trust store (so `promote`'s re-check already refuses the peer). Ends what that peer
-    /// still holds: its connection, if it is the session's — `BYE user_ended` to the peer, then ended
-    /// here exactly as a peer's `BYE` is, so one `.linkLost` naming the retired generation retires
-    /// voice, transfers (bulk tokens included) and synchronised playback through the boundary each
-    /// already has, and the FSM goes to `ENDING`. While its link is down the lifetime it owns is
-    /// reported as `.ownsLifetime`, and the coordinator ends the session as a user's End does. Either
-    /// way nothing more is promoted in this lifetime. Mirrors Android's `PeerRevocation`.
+    /// SEC-007's revocation (ADR-012 Amendments A4 and A6), called **after** the user's forget removed the
+    /// pin from the trust store (so `promote`'s re-check already refuses the peer). Ends what that peer
+    /// still holds: its connection, if it is the session's — ended here exactly as a peer's `BYE` is, so
+    /// one `.linkLost` naming the retired generation retires voice, transfers (bulk tokens included) and
+    /// synchronised playback through the boundary each already has, and the FSM goes to `ENDING`; **then**
+    /// `BYE user_ended` is offered to the peer, best effort and bounded by `byeFlushDeadlineMs`, and the
+    /// connection is closed whether or not it was read. While its link is down the lifetime it owns is
+    /// reported as `.ownsLifetime`, and the coordinator ends the session as a user's End does. Either way
+    /// nothing more is promoted in this lifetime. Mirrors Android's `PeerRevocation`.
+    ///
+    /// **Revocation never waits on the peer it revokes** (Phase 4A N2). The `BYE` used to be awaited
+    /// *first*, with no deadline — and awaiting it is an actor re-entrancy point, so for as long as a
+    /// forgotten phone withheld its reads, every frame it sent was still read as authenticated.
     @discardableResult
     public func revokePeer(_ peerId: PeerId) async -> RevocationOutcome {
         // Decided with no suspension: this actor is re-entrant across `await`.
@@ -1894,11 +1912,17 @@ public actor ControlSessionManager {
         let ownsLifetime = !isShutDown && expectedPeer?.peerId == peerId
         if socket != nil || ownsLifetime { lifetimeRevoked = true }
         guard let socket else { return ownsLifetime ? .ownsLifetime : .nothing }
-        try? await socket.writeFrame(ControlMessages.bye(
+        // Built while this session's id is still the live one: it is the session the peer is told ended.
+        let bye = ControlMessages.bye(
             localPeerId: localPeerId, sessionId: activeSessionId, seq: seqCounter.nextSeq(),
             sentAtMonoUs: monotonicNowUs(), reason: byeReasonUserEnded
-        ))
-        await endConnection(socket, reason: .bye)
+        )
+        // Retired before a byte is written, with nothing in between that suspends. `false` would mean the
+        // connection had already ended on its own; then the lifetime it owns is what has to end.
+        guard await endConnection(socket, reason: .bye, closeSocket: false) else {
+            return ownsLifetime ? .ownsLifetime : .nothing
+        }
+        await socket.writeFinalFrameAndClose(bye, deadlineMs: Self.byeFlushDeadlineMs)
         return .endedConnection
     }
 
@@ -1945,9 +1969,12 @@ public actor ControlSessionManager {
         pairingDeadlineTask?.cancel()
         expectedPeer = nil
         endPairingMode()
+        // Best effort and bounded (Phase 4A N2): a peer that has stopped reading cannot hold End Session
+        // here, because the deadline closes the connection under a stalled send rather than waiting on it.
         if let socket = activeSocket {
-            try? await socket.writeFrame(ControlMessages.bye(localPeerId: localPeerId, sessionId: activeSessionId, seq: seqCounter.nextSeq(), sentAtMonoUs: monotonicNowUs(), reason: reason))
-            socket.close()
+            await socket.writeFinalFrameAndClose(
+                ControlMessages.bye(localPeerId: localPeerId, sessionId: activeSessionId, seq: seqCounter.nextSeq(), sentAtMonoUs: monotonicNowUs(), reason: reason),
+                deadlineMs: Self.byeFlushDeadlineMs)
         }
         activeSocket = nil
         activeIdentity = nil

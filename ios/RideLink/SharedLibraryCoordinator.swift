@@ -166,11 +166,19 @@ public final class SharedLibraryCoordinator {
     /// entry is never evicted out from under the player.
     private let activeCacheHash: @MainActor () -> ContentHash?
 
+    /// Applied **in place** (`ManifestSync.apply(event, to: &syncState)`), never by value: the value form
+    /// copies the whole staged catalogue on every page while this property still holds the old state
+    /// (Phase 4A P4 — 113.9 s of CPU for one hostile synchronisation).
     private var syncState = ManifestSyncState(liveRevision: 0)
     /// SEC-012: PROTOCOL §8.1 rule 6's deadline, which `ManifestSync` has always modelled (`.timeout`)
     /// and nothing ever fired — so a peer that sent `MANIFEST_BEGIN` and went quiet held its staging for
-    /// the rest of the session. Re-armed on every frame of an open sync; on expiry the staging is released.
+    /// the rest of the session. Re-armed only by a frame that advances the open synchronisation (Phase 4A
+    /// P4: an abort naming some other manifest used to re-arm it too, indefinitely); on expiry the staging
+    /// is released.
     private var manifestDeadline: Task<Void, Never>?
+    /// Phase 4A P4: PROTOCOL §8.1 rule 12's whole-synchronisation deadline, armed once when a
+    /// synchronisation opens and never re-armed (`ManifestSyncDeadlines`).
+    private var manifestSyncDeadline: Task<Void, Never>?
     /// SEC-012: `content_hash -> size_bytes` of the manifest entry each queued download was requested
     /// from — the size this phone agreed to receive, checked against the offer by `TransferAdmission`.
     private var expectedSizes: [String: Int64] = [:]
@@ -211,8 +219,7 @@ public final class SharedLibraryCoordinator {
     private let sessionEpoch = SessionEpoch()
 
     private static let negotiationTimeoutNs: UInt64 = 10_000_000_000
-    /// PROTOCOL §8.1 rule 6: 10 s between consecutive frames of an open manifest synchronisation.
-    private static let manifestPageTimeoutNs: UInt64 = 10_000_000_000
+    // PROTOCOL §8.1 rules 6 and 12's manifest deadlines are `ManifestSyncDeadlines` (RideLinkCore).
     private static let chunkSizeBytes = TransferBounds.chunkSize
 
     public init(
@@ -343,8 +350,7 @@ public final class SharedLibraryCoordinator {
         peerVerifiedHashes = []
         servedHashes = [:]
         syncState = ManifestSyncState(liveRevision: 0)
-        manifestDeadline?.cancel()
-        manifestDeadline = nil
+        cancelManifestDeadlines()
         sessionEpoch.bump()
         let hashToClear = activeDownload
         // Amendment A4 Finding V — supersede, resume and cancel *before* `await
@@ -491,31 +497,43 @@ public final class SharedLibraryCoordinator {
         case .request:
             return
         }
-        let (nextState, result) = ManifestSync.apply(event, to: syncState)
-        syncState = nextState
+        let result = ManifestSync.apply(event, to: &syncState)
         if case .committed(_, let entries, _) = result {
             // Atomic swap, exactly ADR-013's rule: the whole catalogue replaces the old one at once.
             remoteEntries = entries
         }
-        // SEC-012: an open sync is always on a deadline; every way one ends cancels it.
-        if syncState.isSyncOpen { armManifestDeadline() } else { cancelManifestDeadline() }
-    }
-
-    /// (Re)starts PROTOCOL §8.1 rule 6's deadline for the sync open now. On expiry `.timeout` aborts it
-    /// and releases its staging — unless a later frame re-armed the deadline first.
-    private func armManifestDeadline() {
-        manifestDeadline?.cancel()
-        manifestDeadline = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: Self.manifestPageTimeoutNs)
-            guard !Task.isCancelled, let self else { return }
-            self.syncState = ManifestSync.apply(.timeout, to: self.syncState).state
-            self.manifestDeadline = nil
+        // SEC-012 / Phase 4A P4: an open sync is always on both deadlines; every way one ends cancels them.
+        switch ManifestSyncDeadlines.effect(of: event, result: result, syncOpen: syncState.isSyncOpen) {
+        case .cancel:
+            cancelManifestDeadlines()
+        case .opened:
+            manifestDeadline = expireManifestSync(after: ManifestSyncDeadlines.pageTimeoutMs, replacing: manifestDeadline)
+            manifestSyncDeadline = expireManifestSync(after: ManifestSyncDeadlines.syncTimeoutMs, replacing: manifestSyncDeadline)
+        case .advanced:
+            manifestDeadline = expireManifestSync(after: ManifestSyncDeadlines.pageTimeoutMs, replacing: manifestDeadline)
+        case .unchanged:
+            break
         }
     }
 
-    private func cancelManifestDeadline() {
+    /// A timer that, unless cancelled first, aborts the open synchronisation with `.timeout` after
+    /// `delayMs` and releases its staging. Every way a synchronisation ends cancels both timers, and a
+    /// new one replaces them, so a timer that fires belongs to the synchronisation open now.
+    private func expireManifestSync(after delayMs: Int64, replacing previous: Task<Void, Never>?) -> Task<Void, Never> {
+        previous?.cancel()
+        return Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delayMs) * 1_000_000)
+            guard !Task.isCancelled, let self else { return }
+            _ = ManifestSync.apply(.timeout, to: &self.syncState)
+            self.cancelManifestDeadlines()
+        }
+    }
+
+    private func cancelManifestDeadlines() {
         manifestDeadline?.cancel()
         manifestDeadline = nil
+        manifestSyncDeadline?.cancel()
+        manifestSyncDeadline = nil
     }
 
     private func serveManifestRequest(sinceRevision: Int64?, maxPageBytes: Int) {

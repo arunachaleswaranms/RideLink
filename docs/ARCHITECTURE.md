@@ -318,12 +318,16 @@ closed **deliberately** so the reconnect ladder cannot re-offer it, and the sess
 **What an unauthenticated host can make a phone hold is bounded** ([ADR-030](DECISIONS/ADR-030-unauthenticated-connection-admission.md),
 SEC-002–SEC-005). Every listener handshakes concurrently — 8 unauthenticated connections at once, 2
 per remote address, 5 s for the whole TLS handshake — and the `HELLO` stage behind it has the same
-bound. Pairing (steps 5–8) is offered only while the discovery session has authenticated nobody:
+8/2 bound and a deadline of its own, 6 s (PROTOCOL §1's silence rule). Each connection's deadline
+belongs to that connection alone: iOS keys it by a lifecycle id the listener never reuses, because an
+`ObjectIdentifier` is reused as soon as its object is freed and a failed connection's stale deadline
+used to cancel the next one mid-handshake (Phase 4A N1, ADR-030 Amendment A3). Pairing (steps 5–8) is offered only while the discovery session has authenticated nobody:
 the first peer through the trust gate owns the session until it ends, so a reconnect can only be that
 peer re-authenticating, and a stranger on the Wi-Fi is refused `untrusted_peer` mid-ride rather than
 offered six digits. A pairing nobody has confirmed holds the one session slot for at most 120 s, at
 most one at a time, at most three a minute per address, and is displaced at once by a peer whose
-stored pin matches. An unauthenticated connection that sends 16 frames achieving nothing is closed.
+stored pin matches. An unauthenticated connection may send 16 frames that achieve nothing; the 17th
+closes it (ADR-030 §4, pinned by `vectors/connection-admission/`).
 
 **Once a phone trusts a peer, pairing a new one is an explicit act** ([ADR-030 Amendment A2](DECISIONS/ADR-030-unauthenticated-connection-admission.md)).
 With a trusted-peer record stored, an unknown identity is refused `untrusted_peer` unless the user has
@@ -382,12 +386,20 @@ is a confirmed control in the *Paired phones* list on both platforms. It works l
   through the same `LinkLost(BYE)` boundary a peer's `BYE` takes, and a listening lifetime it owns,
   which then promotes nothing more (`PeerRevocation` on Android, `revokePeer` on iOS). Because Forget is
   offered only in `IDLE`, the coordinator does not call it; it stays as a tested property of the
-  control plane, not as a second way to end a session.
+  control plane, not as a second way to end a session. **Revocation never waits on the phone it
+  revokes** (Phase 4A N2, [ADR-012 Amendment A6](DECISIONS/ADR-012-spki-peer-identity.md)): the
+  connection's authority is retired first, with no network I/O in between, and only then is `BYE`
+  offered — best effort, for at most 1 s — before the socket is closed whether or not it was read.
+- Closing never waits on the peer either: Android shuts the TCP output down beneath TLS before closing,
+  because a TLS close queues its `close_notify` behind a write a non-reading peer has stalled, and
+  End Session's `BYE` has the same 1 s bound. So Android sends no `close_notify` on any ending; a peer
+  sees end-of-stream, which both platforms already treat as a closed connection, and every protocol on
+  these sockets is length-delimited (ADR-012 Amendments A6 and A10).
 
-**A peer's display name is untrusted text** ([ADR-012 Amendment A5](DECISIONS/ADR-012-spki-peer-identity.md),
-SEC-009): sanitised by the pure `DisplayNamePolicy` (no controls, line breaks or bidi controls, NFC, at
-most 64 scalars) where it enters and where a stored record is read, shown as *reported by the other
-phone*, and never consulted by any trust decision.
+**A peer's display name is untrusted text** ([ADR-012 Amendments A5 and A7](DECISIONS/ADR-012-spki-peer-identity.md),
+SEC-009): sanitised by the pure `DisplayNamePolicy` (no controls, line breaks or bidi controls, no Unicode
+normalisation, at most 64 scalars as received) where it enters and where a stored record is read, shown as
+*reported by the other phone*, and never consulted by any trust decision.
 
 ### 4.4 Fallback when mDNS is blocked
 
@@ -967,7 +979,7 @@ Two properties the domain layer must preserve:
 
 - **Nothing partial is ever promoted.** Pages accumulate in staging; the live catalogue and its `manifest_revision` change only when `MANIFEST_END` validates page count, entry counts and digest. An interrupted synchronisation leaves the previous manifest untouched and restarts from the beginning. This is the same rule as file transfer's atomic promote (§8.3), applied to metadata.
 - **Deltas obey the same limits.** `manifest_revision` still drives incremental sync, and a delta is carried by the same paginated framing, so a large library edit produces several bounded frames rather than one oversized one.
-- **Staging is bounded as it fills** ([ADR-013 Amendment A1](DECISIONS/ADR-013-paginated-manifest-sync.md), SEC-012). Announced totals are enforced on every page, at most 50 000 items and 32 MiB of metadata are ever staged (`ManifestStagingLimits`), and the coordinator fires PROTOCOL §8.1's 10 s deadline so an abandoned synchronisation releases its staging.
+- **Staging is bounded as it fills** ([ADR-013 Amendments A1 and A2](DECISIONS/ADR-013-paginated-manifest-sync.md), SEC-012). Announced totals are enforced on every page, a page must carry at least one item, and at most 50 000 items and 32 MiB of **staged cost** (64 bytes per item plus the UTF-8 length of its strings — an accounting of metadata, not of process memory; measured retained memory is recorded in ADR-013 Amendment A2) are ever staged (`ManifestStagingLimits`). Two deadlines bound an open synchronisation (`ManifestSyncDeadlines`): PROTOCOL §8.1 rule 6's 10 s, re-armed only by a frame that advances it, and rule 12's 300 s for the whole synchronisation, never re-armed. Staging grows in place: the iOS coordinator applies the reducer to its stored state with `inout`, never by value.
 
 Nothing is transferred automatically — transfer is on demand or explicit (FR-011, §9.4).
 

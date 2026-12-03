@@ -1088,7 +1088,120 @@
         "committed": false,
         "final_revision": 6
       },
-      "_note": "Empty pages cost nothing to send; N announced items allow at most N pages."
+      "_note": "Empty pages cost nothing to send: the first one is refused on arrival (ADR-013 Amendment A2), and N announced items allow at most N pages regardless."
+    },
+    {
+      "name": "an-empty-page-aborts-on-arrival",
+      "previous_revision": 6,
+      "events": [
+        {
+          "kind": "Begin",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "kind_field": "full",
+          "manifest_revision": 7,
+          "base_revision": null,
+          "total_entries": 2,
+          "total_removed": 0
+        },
+        {
+          "kind": "Page",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "manifest_revision": 7,
+          "page_index": 0,
+          "entries": [],
+          "removed": []
+        }
+      ],
+      "expect": {
+        "error": "manifest_sequence_error",
+        "committed": false,
+        "final_revision": 6
+      },
+      "_note": "Phase 4A P4: a page that stages nothing is never legitimate; before ADR-013 Amendment A2 this row left the sync open with no error."
+    },
+    {
+      "name": "an-empty-page-aborts-even-when-the-totals-would-still-balance",
+      "previous_revision": 6,
+      "events": [
+        {
+          "kind": "Begin",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "kind_field": "full",
+          "manifest_revision": 7,
+          "base_revision": null,
+          "total_entries": 2,
+          "total_removed": 0
+        },
+        {
+          "kind": "Page",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "manifest_revision": 7,
+          "page_index": 0,
+          "entries": [],
+          "removed": []
+        },
+        {
+          "kind": "Page",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "manifest_revision": 7,
+          "page_index": 1,
+          "entries": [
+            {
+              "content_hash": null,
+              "quick_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            {
+              "content_hash": null,
+              "quick_id": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+            }
+          ],
+          "removed": []
+        },
+        {
+          "kind": "End",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "manifest_revision": 7,
+          "page_count": 2,
+          "total_entries": 2,
+          "total_removed": 0,
+          "digest": "sha256:4fd658b270a06c60dd0c3d7b7e7f64a96add361c622a9cdedd8a602e57b70fd8"
+        }
+      ],
+      "expect": {
+        "error": "manifest_sequence_error",
+        "committed": false,
+        "final_revision": 6
+      },
+      "_note": "Phase 4A P4: before ADR-013 Amendment A2 this sequence committed revision 7 — the empty page cost a page slot and nothing else."
+    },
+    {
+      "name": "an-empty-delta-page-aborts-on-arrival",
+      "previous_revision": 6,
+      "events": [
+        {
+          "kind": "Begin",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "kind_field": "delta",
+          "manifest_revision": 7,
+          "base_revision": 6,
+          "total_entries": 1,
+          "total_removed": 1
+        },
+        {
+          "kind": "Page",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "manifest_revision": 7,
+          "page_index": 0,
+          "entries": [],
+          "removed": []
+        }
+      ],
+      "expect": {
+        "error": "manifest_sequence_error",
+        "committed": false,
+        "final_revision": 6
+      },
+      "_note": "A delta page needs an entry or a removal; neither is nothing."
     },
     {
       "name": "any-page-for-an-empty-manifest-aborts",

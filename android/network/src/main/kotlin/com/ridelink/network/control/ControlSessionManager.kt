@@ -1282,12 +1282,22 @@ class ControlSessionManager(
         applyPairingStep(socket, exchange, step)
     }
 
+    /**
+     * Ends [socket]'s connection if it is still the surviving one, and reports whether it did.
+     *
+     * [closeSocket] `false` is SEC-007's revocation alone (Phase 4A N2, ADR-012 Amendment A6): every
+     * authority the connection held ends here exactly as below, but the socket is left open for the
+     * caller's bounded courtesy `BYE` ([ControlSocket.writeFinalFrameAndClose]), which closes it.
+     * Nothing is lost by the delay: from this return on, everything read from that socket fails the
+     * generation gate or [handleFrame]'s `socket !== activeSocket` check and is dropped unanswered.
+     */
     internal suspend fun endConnection(
         socket: ControlSocket,
         reason: LinkLossReason,
-    ) {
+        closeSocket: Boolean = true,
+    ): Boolean {
         stateLock.withLock {
-            if (activeSocket !== socket) return
+            if (activeSocket !== socket) return false
             activeSocket = null
             activeIdentity = null
             activeIsPairing = false
@@ -1316,7 +1326,10 @@ class ControlSessionManager(
         // problem 137), so the loss below would never be reported. abort() releases it first. Every
         // other ending keeps the graceful close, which PROTOCOL §4.2 requires of a duplicate-connection
         // loser (`BYE`, then `close_notify`, then FIN); a silent peer has no use for a `close_notify`.
-        if (reason == LinkLossReason.NETWORK) socket.abort() else socket.close()
+        // [closeSocket] false is a revocation's: the caller's bounded courtesy `BYE` closes it instead.
+        if (closeSocket) {
+            if (reason == LinkLossReason.NETWORK) socket.abort() else socket.close()
+        }
         pingWaiters.failAll()
 
         when (reason) {
@@ -1330,6 +1343,7 @@ class ControlSessionManager(
             }
             LinkLossReason.DUPLICATE_CONNECTION, LinkLossReason.USER_ENDED -> Unit
         }
+        return true
     }
 
     /**
@@ -1487,12 +1501,12 @@ class ControlSessionManager(
         withContext(ioDispatcher) { inHello.forEach { it.close() } }
         gate.cancelPairingDeadline()
         gate.startLifetime()
-        activeSocket?.let { socket ->
-            runCatching {
-                socket.writeFrame(ControlMessages.bye(localPeerId, activeSessionId, seqCounter.nextSeq(), monotonicNowUs(), reason))
-            }
-            socket.close()
-        }
+        // Best effort and bounded (Phase 4A N2): a peer that has stopped reading cannot hold End Session
+        // here, because the deadline closes the socket under a stalled write rather than waiting on it.
+        activeSocket?.writeFinalFrameAndClose(
+            ControlMessages.bye(localPeerId, activeSessionId, seqCounter.nextSeq(), monotonicNowUs(), reason),
+            BYE_FLUSH_DEADLINE_MS,
+        )
         activeSocket = null
         activeIdentity = null
         activeIsPairing = false

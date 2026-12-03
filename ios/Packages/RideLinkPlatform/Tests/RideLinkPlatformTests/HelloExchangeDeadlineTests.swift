@@ -65,16 +65,30 @@ final class HelloExchangeDeadlineTests: XCTestCase {
         await sut.shutdown()
     }
 
+    /// Phase 4A N3: this test once hung a whole loaded suite permanently. It awaited `held` — an
+    /// **unbounded** `accept()` — before closing the listener, and since SEC-004 a listener absorbs a
+    /// failed server-side handshake and keeps waiting, so one failed handshake meant waiting forever.
+    /// Now every wait is bounded, the scenario (the fake peer's TLS is up, its HELLO never comes) is
+    /// established and asserted before anything is measured, and the listener and the held connection
+    /// are closed on every exit path.
     func testADialledPeerThatNeverAnswersHelloEndsTheAttemptInsteadOfParkingIt() async throws {
         let (sutPeer, fakePeer) = try TestSessions.pairedPeers("9999999999999999", "1111111111111111", aName: "SUT", bName: "fake")
         let listener = try await fakePeer.channel().bind()
+        defer { listener.close() }
         // Accepts TLS and then holds the connection open without ever reading or writing.
-        let held = Task { try await listener.accept() }
+        let boundMs = Int(Self.testBoundNs / 1_000_000)
+        let held = Task { try await listener.accept(timeoutMs: boundMs) }
 
         let sut = manager(sutPeer)
         let (events, continuation) = AsyncStream<ControlEvent>.makeStream()
         await sut.setOnEvent { continuation.yield($0) }
         await sut.connectTo(host: "127.0.0.1", port: listener.localPort, local: sutPeer.local)
+
+        // The scenario under test is "TLS is up and the peer says nothing". If the fake peer's own
+        // handshake never completed, the dial would end for a different reason and prove nothing.
+        let heldConnection = try? await held.value
+        defer { heldConnection?.close() }
+        XCTAssertNotNil(heldConnection, "the fake peer's TLS handshake never completed: the scenario was not established")
 
         let lost = Task<Bool, Never> {
             for await event in events {
@@ -91,8 +105,6 @@ final class HelloExchangeDeadlineTests: XCTestCase {
         bound.cancel()
         XCTAssertTrue(sawLinkLost, "the dial never ended although the peer never answered HELLO")
 
-        (try? await held.value)?.close()
-        listener.close()
         await sut.shutdown()
     }
 }
