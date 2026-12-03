@@ -24,6 +24,38 @@ further down (end the session first, then forget on both phones), plus one check
 has stopped reading — remains proven at the control plane by `NonCooperativeRevocationTest` /
 `NonCooperativeRevocationTests` (real TLS), and its End Session half is Phase 4A's manual step 2, which stands.
 
+## Pairing-completion ownership — STATUS problem 169, ADR-031 Amendment A2 (3 December 2026)
+
+A pairing completion settles only its own exchange, connection, pending activation and listening lifetime.
+Real TLS 1.3 over loopback; a completion is parked at a test-only `LifecycleProbe` point (Android
+`PAIRING_DECISION`, a thread hold before the local decision is applied; iOS `pairingResultWritten`, a parked
+continuation after the pin and the `PAIR_RESULT` write, where the actor suspends anyway) while End Session and,
+where named, a successor pairing run. Six digits are asserted as booleans and never printed.
+
+| Test | Parked completion, then | Expected | Detected the defect (pre-fix) |
+|---|---|---|---|
+| Android `a stale confirmed completion persists its pin and never touches the successor's pairing` | both users confirmed B; End Session; lifetime 2 opens pairing mode and pairs B again; release | B's pin persists; nothing announced; successor not authenticated, prompt and pairing mode untouched; then the successor's own pairing completes: `[PairingSucceeded, Connected]`, generation 1 | `[PairingSucceeded, Connected]` from the stale completion: the successor's unconfirmed pairing authenticated |
+| Android `a confirmed completion that loses the race with End Session …` | `beginShutdown()`; release | pin persists; nothing announced; no live generation; `ENDED`; no prompt; nothing survives `shutdown()` | `[PairingSucceeded]` after End |
+| Android `a stale rejection never clears the successor's …` | "They differ" parked; End Session; lifetime 2 pairs; release | nothing announced; successor's prompt and pairing mode untouched; no pin; successor still completes (generation 1) | `[PairingFailed]` in the successor, and its pending activation cleared |
+| iOS `testAStaleConfirmedCompletionPersistsItsPinAndNeverTouchesTheSuccessorsPairing` | B confirmed both ways (pin written, `PAIR_RESULT` written); End Session; lifetime 2 opens pairing mode and pairs C; release | as the first Android row, with C: C has no pin until both users confirm it | `[pairingSucceeded, connected]`, the successor authenticated at generation 1, its prompt and pairing mode cleared |
+| iOS `testAConfirmedCompletionThatLosesTheRaceWithEndSessionPersistsItsPinAndAnnouncesNothing` | `retireAuthority()` + `beginShutdown()`; release | as the second Android row | `[pairingSucceeded]` after End |
+
+iOS has no stale-rejection row: its `failPairing` callers reach it with no suspension since their own checks,
+so the ownership proof there is a mirror (ADR-031 A2). Re-run green beside these: `PromotionShutdownRaceTest[s]`,
+`PairingSessionIntegrationTest[s]`, `RetiredConnectionPairingTest[s]`, `PeerRevocationTest[s]`,
+`ExplicitPairingModeTest[s]`, `UnsolicitedPairingTest[s]`; iOS also `PairingSessionOrderingTests` and
+`NonCooperativeRevocationTests`.
+
+**MANUAL REQUIRED — record results in `docs/test-results/`.** Not run.
+
+1. **End Session while confirming a first pairing** [OnePlus + second Android phone]. Start a first pairing;
+   on the OnePlus press Confirm and End Session as close together as possible, 10 times; then start discovery
+   again and pair a *different* phone (or the same one after Forget), with "Pair a new phone" where a trusted
+   phone is stored. Expect: the new pairing shows its own six digits and stays on them until both users
+   answer — never a jump to connected, never a vanished prompt. The diagnostics export shows no
+   `PairingSucceeded`/`Connected` after End. Whether the first phone ends up paired depends only on whether
+   both users had confirmed it. The iPhone half is **DEFERRED — HARDWARE NOT AVAILABLE**.
+
 ## Phase 5B.3 session lifecycle and PTT stability — STATUS problems 167 and 168 (3 December 2026)
 
 ### Problem 167 — nothing is created in a listening lifetime after End Session (ADR-031 Amendment A1)

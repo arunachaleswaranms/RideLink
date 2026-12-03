@@ -1445,9 +1445,12 @@ public actor ControlSessionManager {
                         seq: seqCounter.nextSeq(), sentAtMonoUs: monotonicNowUs(),
                         accepted: true, identitySpkiSha256: local.identitySpkiSha256))
             }
-            if let peer = exchange.completedPeer() { succeedPairing(peer) }
+            // The pin is already written. The write above suspended this actor, so End Session — and a whole
+            // successor promotion — may have run inside it; `succeedPairing` proves its own ownership.
+            if let suspension = lifecycleSuspension { await suspension(.pairingResultWritten) }
+            if let peer = exchange.completedPeer() { succeedPairing(socket: socket, exchange: exchange, peer: peer) }
         case .succeeded(let peer):
-            succeedPairing(peer)
+            succeedPairing(socket: socket, exchange: exchange, peer: peer)
         case .failed(let code):
             await failPairing(socket: socket, code: code)
         }
@@ -1456,13 +1459,42 @@ public actor ControlSessionManager {
     /// Both users confirmed and `PairingExchange` has written the pin exactly once. Only now does
     /// the surviving connection become authenticated — `.pairingSucceeded` first (which carries the
     /// session into `CONNECTING`), then `.connected` (`CONNECTING -> CONNECTED`), over the same socket.
-    private func succeedPairing(_ peer: TrustedPeer) {
-        pairing = nil
-        pairingDeadlineTask?.cancel()
-        endPairingMode() // one explicit action admits one pairing (ADR-030 Amendment A2)
-        updatePairingPrompt(nil) // the six digits stop meaning anything the moment this settles
-        emit(.pairingSucceeded(peer: peer))
-        activateAuthenticatedSession()
+    ///
+    /// ADR-031 Amendment A2: a completion belongs to **its own** exchange, connection, pending activation and
+    /// listening lifetime, and settles nothing else. The pin is already written by the time this runs — a
+    /// mutually confirmed pairing persists even if End Session raced it — but the shared state a completion
+    /// resets and the activation it performs are the *current* session's, and an acceptor's completion reaches
+    /// here only after its `PAIR_RESULT` write has suspended this actor. Without the proof, a completion whose
+    /// session had ended cleared a successor's prompt and pairing mode and activated the successor's
+    /// **unconfirmed** pairing.
+    private func succeedPairing(socket: ControlConnection, exchange: PairingExchange, peer: TrustedPeer) {
+        ifPairingOwned(socket: socket, exchange: exchange) { pending in
+            pairing = nil
+            pairingDeadlineTask?.cancel()
+            endPairingMode() // one explicit action admits one pairing (ADR-030 Amendment A2)
+            updatePairingPrompt(nil) // the six digits stop meaning anything the moment this settles
+            emit(.pairingSucceeded(peer: peer))
+            activate(pending) // already inside the promotion's lifetime fence
+        }
+    }
+
+    /// Runs `settle` only while `socket`'s promotion still owns the pairing: its pending activation is the live
+    /// one, its connection is the active one, `exchange` (when given) is the live exchange, and the listening
+    /// lifetime the promotion belonged to has not been retired — all proved inside that lifetime's fence, so End
+    /// Session either runs after `settle` (and retires what it produced) or `settle` never runs.
+    @discardableResult
+    private func ifPairingOwned<T>(
+        socket: ControlConnection, exchange: PairingExchange?, _ settle: (PendingActivation) -> T
+    ) -> T? {
+        guard let pending = pendingActivation, pending.socket === socket else { return nil }
+        let settled: T?? = pending.lifetime.ifLive {
+            let owned = pendingActivation?.socket === socket
+                && pendingActivation?.lifetime === pending.lifetime
+                && activeSocket === socket
+                && (exchange.map { pairing === $0 } ?? true)
+            return owned ? settle(pending) : nil
+        }
+        return settled.flatMap { $0 }
     }
 
     /// PROTOCOL §4.5: "on failure, close the connection." A half-paired session is not a state
@@ -1472,12 +1504,19 @@ public actor ControlSessionManager {
     /// The peer is told why, and then the connection is ended as a **deliberate** close
     /// (`.userEnded`): a pairing someone refused must never come back as an automatic reconnect
     /// that silently re-asks.
+    ///
+    /// ADR-031 Amendment A2: the shared state is reset — and `.pairingFailed` announced — only while `socket`'s own
+    /// promotion still owns the pairing, mirroring Android, where a local decision is applied after a hop. Every
+    /// caller here reaches it with no suspension since its own check, so on this platform the proof is a mirror,
+    /// not a repair; the `ERROR` and the close still go to the connection the failure belongs to.
     private func failPairing(socket: ControlConnection, code: String) async {
-        pairing = nil
-        updatePairingPrompt(nil)
-        pendingActivation = nil
-        endPairingMode() // a failed, rejected or expired pairing spends the explicit action too
-        emit(.pairingFailed(code: code))
+        ifPairingOwned(socket: socket, exchange: nil) { _ in
+            pairing = nil
+            updatePairingPrompt(nil)
+            pendingActivation = nil
+            endPairingMode() // a failed, rejected or expired pairing spends the explicit action too
+            emit(.pairingFailed(code: code))
+        }
         try? await socket.writeFrame(
             ControlMessages.error(
                 localPeerId: localPeerId, sessionId: activeSessionId, seq: seqCounter.nextSeq(),

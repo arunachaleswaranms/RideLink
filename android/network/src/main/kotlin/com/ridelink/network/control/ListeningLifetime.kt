@@ -69,4 +69,10 @@ internal enum class LifecycleProbe {
 
     /** Inside the fence, a reconnect ladder about to start. */
     RECONNECT_ADMITTED,
+
+    /**
+     * A local pairing decision about to be applied — before its pin can be written, outside every fence
+     * (the pairing-completion ownership regressions, ADR-031 Amendment A2).
+     */
+    PAIRING_DECISION,
 }

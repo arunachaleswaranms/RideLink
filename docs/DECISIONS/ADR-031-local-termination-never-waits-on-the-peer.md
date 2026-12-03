@@ -195,6 +195,10 @@ and the trust store; End is about a lifetime.
 
 ## Amendment A1 — 3 December 2026 — retiring authority also ends the lifetime's power to create anything
 
+> **Corrected by [Amendment A2](#amendment-a2--3-december-2026--a-pairing-completion-belongs-to-its-own-exchange-and-nothing-inside-the-fence-touches-the-network)** (3 December 2026): point 4's "nothing inside the fence
+> suspends, blocks or writes" overstated what the fence excludes, and the pairing residual at the end of this
+> amendment was described wrongly. The text below is kept as accepted.
+
 Phase 5B.3, STATUS §4 problem 167. Reproduced deterministically on both platforms against the unmodified
 Phase 5B.2 sources before anything changed (Android 10 of 10 regressions red; iOS 9 regressions red with 14
 failed assertions, plus a tenth found while writing this amendment). No wire change and no vector moved.
@@ -291,3 +295,69 @@ isolation at all. *Latch only `ControlKeepalive`:* rejected — it would close t
 prompt, the events, the read loop, the activation and the ladder open. *Re-check the boolean before each
 step:* rejected — a check followed by an act is the race (End lands between them), and a boolean that
 `startListening` resets cannot tell a stale promotion from a live one.
+
+## Amendment A2 — 3 December 2026 — a pairing completion belongs to its own exchange, and nothing inside the fence touches the network
+
+Final security acceptance of Phase 5B.3; STATUS §4 problem 169. No wire change, no vector moved; `SessionFsm`,
+`SessionGate` and the trusted-peer store are unchanged.
+
+**1. A1 point 4 overstated what the fence excludes.** "Nothing inside the fence suspends, blocks or writes" is
+true of suspension, of socket writes and of the network. It is not true of every blocking step. On Android the
+slot decision runs inside the fence (`stateLock`, then the fence), and `CandidateGate.decide` reads the
+trusted-peer store there: `byPeerId` re-proves the pin (SEC-007) and `permitsPairing` asks `all()` (ADR-030
+Amendment A2). `FileTrustedPeerStore` serialises every call on its own monitor; a cold cache reads the store
+file, and a concurrent `remember`, `touch` or `forget` holds that monitor across a temporary-file write and a
+rename. So End Session's `retire()` can wait for a fenced decision that is itself waiting on **bounded local
+storage access** — never on the network, never on the peer, never on a suspension. That is deliberate: the pin
+re-proof must be atomic with the slot write, or a pin forgotten during the candidate's grace period could still
+take the slot (SEC-007). On iOS both reads happen in `promote` before the fence, so nothing fenced touches
+storage. The rule is therefore: *nothing inside the fence suspends, writes to a socket or touches the network;
+the one blocking step it admits is bounded local storage access (Android's trusted-peer store, under that
+store's monitor).* A1's measured End Session latencies (0.5–1.1 ms Android, 2.2–3.6 ms iOS) were taken with a
+warm store and no concurrent store write; they do not bound a cold read or a racing pin write.
+
+**2. The pairing-completion residual was described wrongly.** A1 said a pairing both users confirmed as End
+Session lands "can still write its pin … the fence refuses the activation that would follow". The pin half is
+right. The activation half was not. `succeedPairing` reset the **live** exchange, prompt, pairing mode and
+deadline, announced `PairingSucceeded`, and activated the **live** `pendingActivation` through
+`activateAuthenticatedSession()` — whichever promotion that belonged to. A completion can outlive its session:
+on Android the local decision is applied on a launched coroutine, and on iOS the acceptor's completion runs
+after its `PAIR_RESULT` write has suspended the actor. If End Session had run and a successor listening
+lifetime had already begun a pairing of its own, the stale completion cleared the successor's prompt and
+pairing mode, announced `PairingSucceeded`, and **authenticated the successor's unconfirmed pairing**
+(`Connected`, generation 1) — the trust gate passed for a phone whose user had confirmed nothing. With End
+Session alone it announced `PairingSucceeded` after End. On Android a stale *rejection* likewise cleared the
+successor's pending activation, so the successor's own pairing could never complete. Reproduced on both
+platforms against the unfixed sources before anything changed.
+
+**The rule.** *A pairing completion settles only its own exchange, on its own connection, with its own
+promotion's pending activation, in the listening lifetime that promotion began in.* `succeedPairing(socket,
+exchange, peer)` and the shared-state half of `failPairing` run only through `ifPairingOwned`, which proves,
+inside `pending.lifetime.ifLive` and therefore atomically with `retire()`: the live `pendingActivation` is this
+socket's (the same object on Android; the same socket and lifetime on iOS), the socket is the active one, and,
+for a success, the exchange is the live one. A success then calls `activate(pending)` directly, inside the fence
+it already holds — it no longer re-reads the live pending activation. Anything else touches nothing and
+announces nothing. A failure still writes its `ERROR` to, and ends, the connection it belongs to.
+
+**Unchanged by design.** A mutually confirmed pairing persists its pin even when End Session or a successor
+races its completion: both users compared and accepted the six digits, `PairingExchange` writes the pin before
+the completion runs, and neither End Session nor this amendment touches the trusted-peer store. What is no
+longer possible is for that completion to announce or activate anything in a session that is not its own. No
+retired session can become active again. Problem 158's, 164's and 167's protections are unchanged, and their
+regressions are green.
+
+**Platform difference, recorded.** On iOS a stale rejection has no window — every `failPairing` caller reaches
+it with no suspension since the check that led there — so the ownership proof in `failPairing` is a mirror
+there, not a repair, and it has no iOS regression. Android's has one.
+
+**Regressions.** `PairingCompletionOwnershipTest` (Android, 3) and `PairingCompletionOwnershipTests` (iOS, 2),
+over real TLS 1.3 on loopback. Each parks a completion at a new test-only `LifecycleProbe` point
+(Android `PAIRING_DECISION`, before the local decision is applied; iOS `pairingResultWritten`, after the pin and
+the `PAIR_RESULT` write) while End Session and, where named, a successor pairing run; nil in production. Red
+against the unfixed sources: Android 3 of 3 (`[PairingSucceeded, Connected]` in the successor;
+`[PairingSucceeded]` after End; `[PairingFailed]` in the successor), iOS 2 of 2 (`[pairingSucceeded,
+connected]`, the successor authenticated at generation 1 with its prompt and pairing mode cleared;
+`[pairingSucceeded]` after End).
+
+**Also accepted here.** A1's iOS ladder-exhaustion fence has no dedicated regression because the 120 s ladder
+budget is not injectable. It is accepted as a documented limitation, covered by source review only.

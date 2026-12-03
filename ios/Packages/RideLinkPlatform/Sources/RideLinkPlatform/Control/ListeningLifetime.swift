@@ -105,4 +105,7 @@ enum LifecycleProbe: Sendable {
     case reconnectStarting
     /// `retireAuthority()` found a registration in progress and is waiting for it to finish.
     case endSessionWaiting
+    /// Awaited after an acceptor's `PAIR_RESULT` write — the pin already written, the completion not yet applied —
+    /// standing in for that write's own suspension (the pairing-completion ownership regressions, ADR-031 A2).
+    case pairingResultWritten
 }

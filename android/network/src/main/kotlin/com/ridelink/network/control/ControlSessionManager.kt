@@ -778,9 +778,10 @@ class ControlSessionManager(
         // ([CandidateGate.currentPinDecision]; ADR-012 Amendments A1, A4 and A10), so whether this candidate pairs is
         // decided here and never from the handshake's possibly stale answer. ADR-031 §1 and its Amendment A1: and
         // only while the lifetime this candidate belongs to is live, atomically with End Session retiring it, so
-        // End Session either sees this slot (and closes it) or this decision never runs. The store is read just
-        // before the fence, not inside it: a forget may hold the store's lock across its disk write, and nothing
-        // inside the fence may wait on a lock.
+        // End Session either sees this slot (and closes it) or this decision never runs. The pin is re-read just
+        // before the fence, so the fence holds one store read fewer; [CandidateGate.decide]'s pairing permission
+        // still reads the store under its monitor inside it — bounded local storage access, never the network
+        // (ADR-031 Amendment A2).
         var pairingRequired = false
         val admission =
             stateLock.withLock {
@@ -1089,7 +1090,10 @@ class ControlSessionManager(
     fun confirmPairing(accepted: Boolean) {
         val exchange = pairing ?: return
         val socket = activeSocket ?: return
-        scope.launch { applyPairingStep(socket, exchange, exchange.onLocalDecision(accepted)) }
+        scope.launch {
+            lifecycleProbe?.invoke(LifecycleProbe.PAIRING_DECISION)
+            applyPairingStep(socket, exchange, exchange.onLocalDecision(accepted))
+        }
     }
 
     private suspend fun applyPairingStep(
@@ -1118,9 +1122,9 @@ class ControlSessionManager(
                         ),
                     )
                 }
-                exchange.completedPeer()?.let { succeedPairing(it) }
+                exchange.completedPeer()?.let { succeedPairing(socket, exchange, it) }
             }
-            is PairingExchange.Step.Succeeded -> succeedPairing(step.peer)
+            is PairingExchange.Step.Succeeded -> succeedPairing(socket, exchange, step.peer)
             is PairingExchange.Step.Failed -> failPairing(socket, step.code)
         }
     }
@@ -1129,14 +1133,46 @@ class ControlSessionManager(
      * Both users confirmed and [PairingExchange] has written the pin exactly once. Only now does
      * the surviving connection become authenticated — `PairingSucceeded` first (which carries the
      * session into `CONNECTING`), then `Connected` (`CONNECTING -> CONNECTED`), over the same socket.
+     *
+     * ADR-031 Amendment A2: only for the pairing that is still in progress — [exchange] on [socket], with that
+     * promotion's own pending activation, in the listening lifetime it was begun in (see [ifPairingOwned]). A
+     * completion that arrives for anything else — after End Session, or after a successor lifetime has begun a
+     * pairing of its own — touches nothing: not the live exchange, prompt, pairing mode or deadline, no event,
+     * and above all not the live pending activation, which belongs to a pairing nobody has confirmed. The pin
+     * [exchange] wrote stays: both users confirmed it.
      */
-    private fun succeedPairing(peer: TrustedPeer) {
-        pairing = null
-        gate.cancelPairingDeadline()
-        pairingMode.close() // one explicit action admits one pairing (ADR-030 Amendment A2)
-        _pairingPrompt.value = null // the six digits stop meaning anything the moment this settles
-        _events.tryEmit(ControlEvent.PairingSucceeded(peer))
-        activateAuthenticatedSession()
+    private fun succeedPairing(
+        socket: ControlSocket,
+        exchange: PairingExchange,
+        peer: TrustedPeer,
+    ) {
+        ifPairingOwned(socket, exchange) { pending ->
+            pairing = null
+            gate.cancelPairingDeadline()
+            pairingMode.close() // one explicit action admits one pairing (ADR-030 Amendment A2)
+            _pairingPrompt.value = null // the six digits stop meaning anything the moment this settles
+            _events.tryEmit(ControlEvent.PairingSucceeded(peer))
+            activate(pending) // already inside the promotion's lifetime fence
+        }
+    }
+
+    /**
+     * ADR-031 Amendment A2: runs [settle] only while [socket]'s pairing is still the one in progress — the
+     * pending activation is the one that socket's promotion created, [exchange] (when given) is still the live
+     * exchange, and the listening lifetime that promotion belonged to is still live — atomically with End
+     * Session retiring that lifetime. Returns null, having run nothing, for a completion that belongs to anything
+     * else. [settle] runs inside the lifetime's fence, so it must not suspend, block or write to the network.
+     */
+    private fun <T> ifPairingOwned(
+        socket: ControlSocket,
+        exchange: PairingExchange?,
+        settle: (PendingActivation) -> T,
+    ): T? {
+        val pending = pendingActivation?.takeIf { it.socket === socket } ?: return null
+        return pending.lifetime.ifLive {
+            val owned = pendingActivation === pending && activeSocket === socket && (exchange == null || pairing === exchange)
+            if (owned) settle(pending) else null
+        }
     }
 
     /**
@@ -1152,11 +1188,17 @@ class ControlSessionManager(
         socket: ControlSocket,
         code: String,
     ) {
-        pairing = null
-        _pairingPrompt.value = null
-        pendingActivation = null
-        pairingMode.close() // a failed, rejected or expired pairing spends the explicit action too
-        _events.tryEmit(ControlEvent.PairingFailed(code))
+        // ADR-031 Amendment A2: the shared pairing state is cleared, and the failure announced, only for the
+        // pairing still in progress on [socket]. A stale failure — its lifetime ended, or a successor's pairing
+        // now live — must not clear the successor's prompt, pairing mode or pending activation; its own socket
+        // is still told and ended below, which [endConnection] scopes to that socket by itself.
+        ifPairingOwned(socket, exchange = null) {
+            pairing = null
+            _pairingPrompt.value = null
+            pendingActivation = null
+            pairingMode.close() // a failed, rejected or expired pairing spends the explicit action too
+            _events.tryEmit(ControlEvent.PairingFailed(code))
+        }
         runCatching {
             socket.writeFrame(
                 ControlMessages.error(
