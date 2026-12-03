@@ -1,10 +1,17 @@
 # Phase 9A.5 — release UX and large-library reliability
 
-Baseline: `main` at `5575269ed1183972524ac9552f9c6fa444540da5` (PR #17).
-Branch: `phase9a-5/release-ux-library`. **Not merged; stopped for independent review.**
-Nothing here is a physical qualification result. The OnePlus Nord 5 was attached over wireless adb
-throughout and **nothing was installed on it**: every instrumented run pinned `ANDROID_SERIAL` to
-the `RideLink_API36` emulator.
+Implementation baseline: `main` at `5575269ed1183972524ac9552f9c6fa444540da5` (PR #17).
+**PR #18 was independently reviewed and squash-merged on 10 October 2026.** Approved head
+`a36a274bebdc8f11f042bf08250a4ddb7d04182e`; merged head
+`4104e81fa5ce9bd197d2d1b6769966e47be590d1`; both have tree
+`71f5fd0bec0c7c2621be4f69b2a274e6e55cf0f5`.
+
+The implementation evidence below is not physical qualification. During implementation the
+OnePlus Nord 5 was attached over wireless adb and **nothing was installed on it**: every
+instrumented run pinned `ANDROID_SERIAL` to the `RideLink_API36` emulator. The post-merge physical
+qualification record is [PHASE9A5_ANDROID_PHYSICAL.md](PHASE9A5_ANDROID_PHYSICAL.md);
+[PHASE9A_ANDROID_PHYSICAL.md §15](PHASE9A_ANDROID_PHYSICAL.md#15-phase-9a5-post-merge-security-and-android-physical-qualification-10-october-2026)
+is the earlier same-day snapshot it superseded.
 
 Phase 9A's physical run found five defects and a UX backlog
 ([PHASE9A_ANDROID_PHYSICAL.md](PHASE9A_ANDROID_PHYSICAL.md) §11, §14; STATUS §4 problems 112–116).

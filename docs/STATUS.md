@@ -460,6 +460,42 @@ no software/security rerun was requested. Peer/iOS/two-device/Bluetooth gates re
 See [the Phase 9A.5 physical report](PHASE9A5_ANDROID_PHYSICAL.md) for exact artifact, steps,
 measurements, sanitized evidence and unresolved gates. **No Phase 9 or V1 readiness claim.**
 
+The entry below records the earlier same-day state (Security attempt 2 still running; ADB listing only an
+emulator). It was committed only on 3 December 2026, on the security-remediation line, and reaches `main`
+through that integration. The two entries above supersede it, and
+[PHASE9A5_ANDROID_PHYSICAL.md](PHASE9A5_ANDROID_PHYSICAL.md) is the physical record.
+
+**10 October 2026 (earliest of the three 10 October entries; superseded by the two above, kept as the
+record of that moment) — Phase 9A.5 merged; post-merge Security rerun in progress; Android physical
+qualification BLOCKED — physical device unavailable.** PR #18 is already independently reviewed
+and squash-merged. `main` / `origin/main` were verified at
+`4104e81fa5ce9bd197d2d1b6769966e47be590d1`, tree
+`71f5fd0bec0c7c2621be4f69b2a274e6e55cf0f5`, identical to both the approved PR head and the actual
+successful PR Security checkout. Post-merge CI
+[38026957397](https://github.com/arunachaleswaranms/RideLink/actions/runs/38026957397) passed Android
+and iOS. Security [38026957430](https://github.com/arunachaleswaranms/RideLink/actions/runs/38026957430)
+attempt 1 hit the explicit 45-minute Swift job timeout during `xcodebuild`, before analysis; it did
+not report a vulnerability. A full unchanged-SHA rerun, attempt 2, is being monitored to completion.
+
+The exact merged release APK is built and verified: SHA-256
+`7cdcfc29c945fbd461e98f57f31e141c29b34101b3d857c9df0a8e9f5b80fb75`, signer SHA-256
+`51d88fc76947c7027fa8fad18a77961c4d1e5c14e950c70d6888ada9240b3ee2` (same key as Phase 9A),
+`com.ridelink.app`, release/non-debuggable, version 0.1.0 (1). The old signed APK and historical
+qualification evidence remain intact. **No installation or physical test was performed**:
+ADB lists only an emulator and no wireless-debugging service. L-06/L-07/L-08/Q-01/N-01/N-02 and
+lifecycle are **BLOCKED**; N-03/N-04, Q-02 and all peer/iPhone/two-phone gates remain **DEFERRED**.
+The expected OnePlus model, current OS build, installed artifact and ~3,460-track count still need
+live confirmation. No new product defect is inferred from the hardware blocker.
+
+Detailed diagnosis, artifact provenance, per-case expected/actual results and guarded resume
+commands are in [PHASE9A_ANDROID_PHYSICAL.md §15](PHASE9A_ANDROID_PHYSICAL.md#15-phase-9a5-post-merge-security-and-android-physical-qualification-10-october-2026).
+Next: finish Security, reconnect and verify the physical OnePlus, check the existing installation,
+then update in place with the pinned APK and execute TEST_PLAN §4.3a plus the compact lifecycle
+smoke. Do not erase app data/trust or real music. **Phase 9A.5 physical acceptance is blocked;
+Phase 9 is not complete and V1 readiness is not established.**
+
+The 9 October entry below is the historical implementation/review handoff.
+
 **9 October 2026 — Phase 9A.5, release UX and large-library reliability, on `5575269` (PR #17);
 READY FOR INDEPENDENT REVIEW — PHASE 9A.5 ([PHASE9A5_RELEASE_UX.md](PHASE9A5_RELEASE_UX.md)).**
 Branch `phase9a-5/release-ux-library`. **Nothing ran on the OnePlus**: every install and
