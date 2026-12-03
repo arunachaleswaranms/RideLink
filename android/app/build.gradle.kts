@@ -93,6 +93,12 @@ dependencies {
     testImplementation(libs.kotlin.test)
     testImplementation(libs.kotlin.test.junit5)
     testImplementation(libs.kotlinx.coroutines.test)
+    // TEST ONLY, never shipped — the same substitution `:network`'s tests make (see its build file):
+    // Android's TLS stack is Conscrypt, and `SessionCoordinatorNonCooperativeEndTest` (STATUS §4 problem
+    // 158) drives the real coordinator over real TLS. The JDK's own provider closes a socket differently —
+    // its `shutdownOutput()` sends `close_notify` under the lock a stalled writer holds — so measuring End
+    // Session over it would measure a TLS stack no RideLink phone runs.
+    testImplementation(libs.conscrypt.openjdk.uber)
 
     androidTestImplementation(libs.androidx.test.runner)
     androidTestImplementation(libs.androidx.test.junit)

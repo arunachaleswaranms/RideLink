@@ -175,6 +175,15 @@ public actor ControlSessionManager {
     private var keepaliveTask: Task<Void, Never>?
     private var clockSyncTask: Task<Void, Never>?
     private var lastPongAtMonoUs: Int64 = .min
+    /// ADR-031 §3: the `PING`s whose answer would still count as liveness on this connection.
+    private var pingLedger = PingLedger()
+    /// `PONG`s refused because they answered nothing this side holds (ADR-031 §3). A count, never an alert.
+    public private(set) var refusedPongs = 0
+    /// ADR-031 §3: a keepalive `PING` write not yet settled; the next keepalive tick does not add another.
+    private var keepaliveWriteInFlight = false
+    /// End Session's courtesy `BYE` and close, started by `beginShutdown` and awaited by `shutdown`.
+    private var closingTask: Task<Void, Never>?
+    private var closingSocket: ControlConnection?
     /// The session's one clock/RTT owner (ARCHITECTURE §7.1, ADR-024 §2). Replaces the plain
     /// `clockState` field this class used to carry: the estimator state, the bounded RTT window the
     /// Phase 5 scheduling lead is computed from, and the published `SessionClockEstimate` all belong
@@ -214,10 +223,10 @@ public actor ControlSessionManager {
     /// ADR-025 §1: held in `authenticatedRecordBox` rather than in plain actor storage, so the
     /// relays can read *which generation owns the connection right now* synchronously, without an
     /// `await` into this actor. One source of truth, not a mirror — see `AuthenticatedConnectionBox`.
-    private var authenticatedConnection: AuthenticatedConnection? {
-        get { authenticatedRecordBox.current() }
-        set { authenticatedRecordBox.set(newValue) }
-    }
+    ///
+    /// ADR-031 §1: read-only here. Every write is one of the box's own decisions — `install`, `clear`,
+    /// `retireAndLatch` — so End Session's latch and an activation cannot interleave.
+    private var authenticatedConnection: AuthenticatedConnection? { authenticatedRecordBox.current() }
 
     private let authenticatedRecordBox = AuthenticatedConnectionBox()
 
@@ -468,24 +477,25 @@ public actor ControlSessionManager {
     /// connection can be handed out under a predecessor's number. That is exactly the reasoning
     /// `ReadFrameBinding.of` uses inbound; this is the same record answering the same question in the
     /// other direction.
+    ///
+    /// ADR-031 §2: every relay write goes through the record that authorised it, so retiring the record
+    /// ends every such write still waiting on the peer.
     private func authenticatedWriter(for generation: Int64) -> AuthenticatedFrameWriter? {
         guard let record = authenticatedConnection, record.generation == generation else { return nil }
-        let connection = record.connection
-        return { envelope in
-            do {
-                try await connection.writeFrame(envelope)
-                return true
-            } catch {
-                return false
-            }
-        }
+        return Self.writer(for: record)
     }
 
     private func authenticatedWriter() -> AuthenticatedFrameWriter? {
-        guard let socket = activeSocket, authenticated else { return nil }
+        guard let socket = activeSocket, let record = authenticatedConnection, record.connection === socket else { return nil }
+        return Self.writer(for: record)
+    }
+
+    private static func writer(for record: AuthenticatedConnection) -> AuthenticatedFrameWriter {
+        let connection = record.connection
+        let retirement = record.retirement
         return { envelope in
             do {
-                try await socket.writeFrame(envelope)
+                try await connection.writeFrame(envelope, unless: retirement)
                 return true
             } catch {
                 return false
@@ -576,6 +586,10 @@ public actor ControlSessionManager {
     public func startListening(local: LocalHandshakeIdentity) async throws -> UInt16 {
         isShutDown = false
         lifetimeRevoked = false
+        authenticatedRecordBox.reopen()
+        closingTask = nil
+        closingSocket = nil
+        pingLedger.clear()
         // A new listening lifetime is a new discovery session: the user's own pairing window
         // reopens, and nothing pinned by the previous session's peer carries over (ADR-030 §2). The
         // explicit pairing mode is closed, not opened: only the user's own action opens it (A2).
@@ -972,7 +986,8 @@ public actor ControlSessionManager {
     private func promote(_ candidate: DuplicateConnectionArbiter.Candidate) async {
         guard case .success(let remotePeerId, _, let sessionId, let leaderPeerId, let peerSpki, let handshakePin) =
             candidate.outcome else { return }
-        guard !isShutDown else {
+        // ADR-031 §1: End Session latches the lifetime from the main actor before this actor hears of it.
+        guard !isShutDown, !authenticatedRecordBox.isLatched else {
             candidate.socket.close()
             return
         }
@@ -1079,8 +1094,10 @@ public actor ControlSessionManager {
         activeSessionId = sessionId
         endedDeliberately = false
         clockTracker.reset()
-        authenticatedConnection = nil
+        authenticatedRecordBox.clear()
         lastPongAtMonoUs = monotonicNowUs()
+        pingLedger.clear()
+        keepaliveWriteInFlight = false
         preAuthBudget = PreAuthenticationFrameBudget()
 
         let isLeader = leaderPeerId.value == localPeerId.value
@@ -1194,9 +1211,12 @@ public actor ControlSessionManager {
         // reconnect can never let a stale transfer's token or completion apply to the new one.
         authenticationGeneration += 1
         // ADR-024 Amendment A7: the generation is bound to **this connection**, here, once. Every
-        // frame read off it is authorised by this record for as long as that frame exists.
-        authenticatedConnection = AuthenticatedConnection(
-            connection: pending.socket, generation: authenticationGeneration)
+        // frame read off it is authorised by this record for as long as that frame exists. ADR-031 §1:
+        // and never after End Session has latched the lifetime — an activation that loses that race emits
+        // nothing, and the shutdown already under way closes its connection.
+        guard authenticatedRecordBox.install(
+            AuthenticatedConnection(connection: pending.socket, generation: authenticationGeneration))
+        else { return }
         // ADR-030 §2: the first peer to pass the trust gate owns this listening lifetime, and only a
         // real authentication refills the reconnect budget (SEC-002).
         if expectedPeer == nil { expectedPeer = pending.identity }
@@ -1540,10 +1560,16 @@ public actor ControlSessionManager {
             // brief §11) — the same way a malformed field is dropped above. ClockSync's own
             // algorithm and shared vectors are untouched.
             guard isPlausibleClockSample(t1: t1, t2: t2, t3: t3, t4: t4) else { return }
+            // ADR-031 §3: liveness, the RTT window and a waiting clock sample all need an answer to a PING
+            // this side sent on this connection within PROTOCOL §1's 6 s — consumed, so it counts once.
+            guard pingLedger.match(t1: t1, nowUs: t4) else {
+                refusedPongs += 1
+                return
+            }
             lastPongAtMonoUs = t4
             pingRequests.succeed(id: t1, with: ClockSync.Sample(t1MonoUs: t1, t2MonoUs: t2, t3MonoUs: t3, t4MonoUs: t4))
             let rttUs = (t4 - t1) - (t3 - t2)
-            // Every PONG feeds the RTT window, keepalive ones included: ARCHITECTURE §7.2's
+            // Every *matched* PONG feeds the RTT window, keepalive ones included: ARCHITECTURE §7.2's
             // `4 x rtt_p95` wants all the history the link has produced, while the *offset* estimate
             // still only ever moves on a full §7.1 window.
             clockTracker.recordRtt(rttUs)
@@ -1646,15 +1672,18 @@ public actor ControlSessionManager {
         activeSocket = nil
         activeIdentity = nil
         activeIsPairing = false
-        endedDeliberately = reason != .network
+        endedDeliberately = isShutDown || authenticatedRecordBox.isLatched || reason != .network
         // Captured **before** the record is cleared, and identity-checked against the connection that
         // is actually ending, so it is the generation this connection's own activation assigned and
         // not whatever happens to be authenticated (ADR-024 Amendment A7's rule, applied to the
         // boundary itself). Nil here means this connection never passed the trust gate, so it never
         // admitted a `VOICE_*` frame and there is no semantic work for its loss to own (STATUS §4
         // problem 60).
-        let retiredAuthGeneration = authenticatedConnection.flatMap { $0.connection === socket ? $0.generation : nil }
-        authenticatedConnection = nil
+        //
+        // ADR-031 §2: and retired, not merely dropped — every write made under it stops waiting on the peer.
+        // The box hands the record to exactly one caller, which is what lets exactly one boundary be
+        // announced when this races End Session (below).
+        let retiredAuthGeneration = authenticatedRecordBox.clear().flatMap { $0.connection === socket ? $0.generation : nil }
         pendingActivation = nil
         // A six-digit code belongs to one live TLS session (PROTOCOL §4.5.1). The moment that
         // session ends the code means nothing, so it is dropped here too rather than left on a
@@ -1669,6 +1698,13 @@ public actor ControlSessionManager {
         clockSyncTask?.cancel()
         if closeSocket { socket.close() }
         failAllPendingPings(with: ControlTransportError.notReady)
+        pingLedger.clear()
+        // ADR-031 §1: once End Session has begun, the boundary belongs to whichever of this and the latch
+        // retired the authenticated record — never both, never neither. Here: announce only a record this
+        // call retired itself.
+        // On this platform End Session's first step (`retireAuthority`) runs on the main actor before this
+        // actor hears of it, so the latch counts as "begun" too.
+        if isShutDown || authenticatedRecordBox.isLatched, retiredAuthGeneration == nil { return true }
 
         switch reason {
         case .network:
@@ -1691,7 +1727,10 @@ public actor ControlSessionManager {
                 await endConnection(socket, reason: .network)
                 return
             }
-            _ = try? await sendPingAndAwait(socket: socket, timeoutMs: Self.pingTimeoutMs)
+            // ADR-031 §3: one keepalive PING write at a time. The verdict above is judged on schedule
+            // whatever the transport is doing, and a stalled transport holds one write, never a queue.
+            guard !keepaliveWriteInFlight else { continue }
+            _ = try? await sendPingAndAwait(socket: socket, timeoutMs: Self.pingTimeoutMs, keepalive: true)
         }
     }
 
@@ -1759,21 +1798,28 @@ public actor ControlSessionManager {
     /// GitHub Actions run 33033917411). The `Task.isCancelled` guard after the sleep additionally
     /// ensures a cancelled timeout task can never call `fail` at all — closing the (astronomically
     /// unlikely but provable) hazard of a stale wakeup targeting a since-reused id.
-    private func sendPingAndAwait(socket: ControlConnection, timeoutMs: Int64) async throws -> ClockSync.Sample {
+    ///
+    /// ADR-031 §3: the `t1` is issued by `pingLedger` first, so only an answer to it can count as liveness —
+    /// and the ledger keeps it for PROTOCOL §1's 6 s even after this waiter times out, so a slow-but-live
+    /// link still proves itself. The write is one of the connection's owned writes, so `shutdown` joins it
+    /// once the close has ended it; `keepalive` marks it as the one keepalive write allowed in flight.
+    private func sendPingAndAwait(socket: ControlConnection, timeoutMs: Int64, keepalive: Bool = false) async throws -> ClockSync.Sample {
+        let now = monotonicNowUs()
+        let proposed = pingLedger.issue(proposedT1: now, nowUs: now)
+        if keepalive { keepaliveWriteInFlight = true }
         return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<ClockSync.Sample, Error>) in
-            let t1 = self.pingRequests.reserveAndRegister(startingFrom: self.monotonicNowUs(), continuation: continuation)
+            let t1 = self.pingRequests.reserveAndRegister(startingFrom: proposed, continuation: continuation)
             let timeoutTask = Task {
                 try? await Task.sleep(nanoseconds: UInt64(max(0, timeoutMs)) * 1_000_000)
                 guard !Task.isCancelled else { return }
                 self.timeoutPing(t1: t1)
             }
             self.pingRequests.attachTimeout(id: t1, timeoutTask: timeoutTask)
+            let write = socket.startOwnedWrite(ControlMessages.ping(localPeerId: self.localPeerId, sessionId: self.activeSessionId, seq: self.seqCounter.nextSeq(), sentAtMonoUs: t1, t1MonoUs: t1))
             Task {
-                do {
-                    try await socket.writeFrame(ControlMessages.ping(localPeerId: self.localPeerId, sessionId: self.activeSessionId, seq: self.seqCounter.nextSeq(), sentAtMonoUs: t1, t1MonoUs: t1))
-                } catch {
-                    self.failPing(t1: t1, error: error)
-                }
+                let written = await write.value
+                if keepalive { self.keepaliveWriteInFlight = false }
+                if !written { self.failPing(t1: t1, error: ControlTransportError.writeFailed("ping not written")) }
             }
         }
     }
@@ -1818,6 +1864,8 @@ public actor ControlSessionManager {
     /// back to this same, already-running ladder instead of emitting an event that could start a
     /// second one (this session's brief §3).
     public func beginReconnect(local: LocalHandshakeIdentity, host: String, port: UInt16) async {
+        // ADR-031 §1: an ended session is never reactivated by a ladder started after its end.
+        guard !isShutDown, !authenticatedRecordBox.isLatched else { return }
         updateDiagnostics { $0.controlState = .reconnecting }
         reconnectController.start(
             onAttempt: { [weak self] in
@@ -1879,6 +1927,15 @@ public actor ControlSessionManager {
         }
     }
 
+    /// Test seam (ADR-031 §3): records a `PING` as if it had just been written, carrying `proposedT1`.
+    /// `internal`, so only this package's tests can issue one.
+    func issuePingForTest(proposedT1: Int64) -> Int64 {
+        pingLedger.issue(proposedT1: proposedT1, nowUs: monotonicNowUs())
+    }
+
+    /// `PING`s whose answer would still count as liveness — for tests that prove a boundary forgot them.
+    var heldPingCount: Int { pingLedger.count }
+
     /// Exposed for the frame-allowlist property test (PROTOCOL §7.1). `internal`, and read-only.
     static var preAuthenticationFrameTypesForTest: Set<String> { preAuthenticationFrameTypes }
 
@@ -1926,10 +1983,63 @@ public actor ControlSessionManager {
         return .endedConnection
     }
 
-    public func shutdown(reason: String = byeReasonShutdown) async {
+    /// **End Session's first step, synchronous and callable from the main actor** (STATUS §4 problem 158,
+    /// ADR-031 §1). Retires the authenticated record — every relay write still waiting on the peer returns at
+    /// once, no relay can resolve a writer, every frame read from now on fails the generation gate, and
+    /// `liveAuthenticatedGeneration()` is nil, which is what bulk-transfer authorisation checks — and latches
+    /// the listening lifetime, so no promotion, activation or reconnect still in flight on this actor can
+    /// authenticate anything in it. Nothing here suspends, blocks or writes, and nothing waits on this actor:
+    /// that is the point of it being `nonisolated`. `beginShutdown`/`shutdown` do the rest. Idempotent; a
+    /// trusted-peer record is never touched — ending a session is not revoking a peer.
+    /// Mirrors the authority half of Android's `ControlSessionManager.beginShutdown`.
+    @discardableResult
+    public nonisolated func retireAuthority() -> Int64? {
+        authenticatedRecordBox.retireAndLatch()
+    }
+
+    /// The actor-isolated rest of End Session's first step (ADR-031 §1): authority retired (again —
+    /// idempotent), the reconnect ladder, pairing, the read, keepalive and clock loops stopped, the one
+    /// boundary announced — `.linkLost(.userEnded)` naming the generation the latch retired, once — and the
+    /// courtesy `BYE` and the close **started**, bounded by `byeFlushDeadlineMs` and awaited by `shutdown`.
+    /// Everything before the reconnect controller's `await` happens in one actor turn.
+    public func beginShutdown(reason: String = byeReasonShutdown) async {
+        retireAuthority()
+        let firstCall = !isShutDown
         isShutDown = true
+        endedDeliberately = true
+        pendingActivation = nil
         pairing = nil
-        authenticatedConnection = nil
+        updatePairingPrompt(nil)
+        pairingDeadlineTask?.cancel()
+        endPairingMode()
+        keepaliveTask?.cancel()
+        clockSyncTask?.cancel()
+        readLoopTask?.cancel()
+        pingLedger.clear()
+        failAllPendingPings(with: ControlTransportError.notReady)
+        updateDiagnostics { $0.controlState = .ended }
+        if let generation = authenticatedRecordBox.takeRetiredByLatch() {
+            emit(.linkLost(reason: .userEnded, retiredAuthGeneration: generation))
+        }
+        if firstCall, let socket = activeSocket {
+            let bye = ControlMessages.bye(
+                localPeerId: localPeerId, sessionId: activeSessionId, seq: seqCounter.nextSeq(),
+                sentAtMonoUs: monotonicNowUs(), reason: reason)
+            closingSocket = socket
+            closingTask = Task { await socket.writeFinalFrameAndClose(bye, deadlineMs: Self.byeFlushDeadlineMs) }
+        }
+        // Synchronous since STATUS §4 problem 125 made the controller a lock rather than an actor, so the
+        // ladder is cancelled before this returns, with no suspension in between.
+        reconnectController.cancel()
+    }
+
+    /// Ends this listening lifetime: `beginShutdown` first — so authority is retired and the transport is
+    /// closing before anything here can wait — then the rest, bounded throughout. The courtesy `BYE` has
+    /// `byeFlushDeadlineMs` and the connection is closed under it either way (Phase 4A N2), which is also
+    /// what ends any send a peer that stopped reading had parked; only then are those sends joined, so every
+    /// write this lifetime started is over when this returns (CLAUDE.md rule 21).
+    public func shutdown(reason: String = byeReasonShutdown) async {
+        await beginShutdown(reason: reason)
         // Counters only — see `AudioStateRelay.resetCounters()`. This used to detach every relay sink,
         // which silently killed Phase 4 and Phase 5 for the rest of the process (STATUS §4 problem 54):
         // their sinks are installed once per process by coordinators that deliberately outlive a
@@ -1942,19 +2052,12 @@ public actor ControlSessionManager {
         await resync.resetCounters()
         await transfer.resetCounters()
         await playback.resetCounters()
-        pendingActivation = nil
-        updatePairingPrompt(nil)
-        endedDeliberately = true
-        reconnectController.cancel()
         // …and reset, not merely cancel: `cancel()` leaves the attempt count and the spent budget where
         // the previous session left them. `promote` ends the run and resets them too, but
         // an exhausted 120 s budget handed to the next session is exactly the class of defect this pass
         // exists to close — session-lifetime state surviving into a successor.
         reconnectController.reset()
         acceptTask?.cancel()
-        keepaliveTask?.cancel()
-        clockSyncTask?.cancel()
-        readLoopTask?.cancel()
         // Candidate sockets the arbiter is still holding (awaiting a rival, or mid grace-period)
         // are real open sockets — close them rather than leaving them to resolve on their own
         // after this manager is gone (this session's brief §9/§10).
@@ -1966,20 +2069,19 @@ public actor ControlSessionManager {
         for socket in candidates.values {
             socket.close()
         }
-        pairingDeadlineTask?.cancel()
         expectedPeer = nil
-        endPairingMode()
         // Best effort and bounded (Phase 4A N2): a peer that has stopped reading cannot hold End Session
         // here, because the deadline closes the connection under a stalled send rather than waiting on it.
-        if let socket = activeSocket {
-            await socket.writeFinalFrameAndClose(
-                ControlMessages.bye(localPeerId: localPeerId, sessionId: activeSessionId, seq: seqCounter.nextSeq(), sentAtMonoUs: monotonicNowUs(), reason: reason),
-                deadlineMs: Self.byeFlushDeadlineMs)
-        }
+        // The task was started by `beginShutdown`; this only awaits it.
+        await closingTask?.value
+        let socket = closingSocket
+        socket?.close() // idempotent, never waits on the peer: the close holds even if the task never ran
         activeSocket = nil
         activeIdentity = nil
         activeIsPairing = false
         listener?.close()
+        // Bounded now that the connection is closed: the close is what ends a send the peer never drained.
+        await socket?.awaitWritesSettled()
         failAllPendingPings(with: ControlTransportError.notReady)
         updateDiagnostics { $0 = ControlDiagnostics(); $0.controlState = .ended }
     }

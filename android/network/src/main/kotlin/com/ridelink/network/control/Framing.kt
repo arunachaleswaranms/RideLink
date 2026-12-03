@@ -6,9 +6,11 @@ import com.ridelink.core.protocol.EnvelopeCodec
 import com.ridelink.core.protocol.FrameLimits
 import com.ridelink.core.security.ConnectionAdmission
 import com.ridelink.core.security.HandshakeAdmission
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
@@ -16,8 +18,12 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ClosedReceiveChannelException
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -93,6 +99,14 @@ class ControlSocket internal constructor(
     private val output = DataOutputStream(BufferedOutputStream(socket.getOutputStream()))
     private val writeLock = Mutex()
 
+    /**
+     * Writes [writeFrameUnless] has handed off and may have stopped waiting for (STATUS §4 problem 158,
+     * ADR-031 §2). Owned by this socket: [close] cancels the ones still queued for [writeLock], and the
+     * one inside a blocking write ends when [close] fails it, after which [awaitWritesSettled] returns.
+     */
+    private val detachedWrites = SupervisorJob()
+    private val detachedWriteScope = CoroutineScope(detachedWrites + ioDispatcher)
+
     val remoteHost: String get() = socket.inetAddress?.hostAddress ?: "unknown"
     val remotePort: Int get() = socket.port
     val isClosed: Boolean get() = socket.isClosed
@@ -140,6 +154,60 @@ class ControlSocket internal constructor(
                 }
             }
         }
+
+    /**
+     * STATUS §4 problem 158 (ADR-031 §2): [writeFrame], unless [abandon] completes first — **the caller's
+     * wait ends then, whatever the peer is doing.** [abandon] is a control lifetime's retirement signal
+     * ([AuthenticatedConnection.retire]), so once local authority over a connection has been withdrawn
+     * nothing that wrote on its behalf is still waiting on that connection's peer.
+     *
+     * A blocking socket write cannot be interrupted by cancellation, and [writeFrame] runs it on the
+     * caller's own coroutine, so a caller whose write the peer stopped draining could not return — not to
+     * cancellation, not to a retirement — until something closed the socket: Phase 5A probe B1's session
+     * coroutine that `cancelAndJoin` could not join, and B2's voice controller that could not release the
+     * microphone while its closing `VOICE_STATE` was unwritten. Here the write runs as a child of this
+     * socket's own scope instead, and the caller waits on whichever of it and [abandon] finishes first; the
+     * caller is also free to be cancelled. An abandoned write is not lost track of: it stays this socket's,
+     * [close] ends it, and [awaitWritesSettled] joins it. At most one per caller that was waiting when
+     * [abandon] fired can exist, because a retired lifetime admits no new writes.
+     *
+     * Throws [IOException] when the write failed or was abandoned — the outcome every caller already
+     * treats as "not sent".
+     */
+    suspend fun writeFrameUnless(
+        envelope: Envelope,
+        abandon: Job,
+    ) {
+        val written = !abandon.isCompleted && awaitWriteOrAbandonment(envelope, abandon)
+        if (!written) throw IOException(ABANDONED)
+    }
+
+    /** True once the detached write of [envelope] completed; false if [abandon] fired first. */
+    private suspend fun awaitWriteOrAbandonment(
+        envelope: Envelope,
+        abandon: Job,
+    ): Boolean {
+        val write = detachedWriteScope.async { writeFrame(envelope) }
+        return try {
+            select<Boolean> {
+                write.onAwait { true }
+                abandon.onJoin { false }
+            }
+        } catch (cancelled: CancellationException) {
+            // Either this caller was cancelled (rethrown as is) or [close] cancelled the write before it
+            // started — which, to the caller, is a write that failed.
+            currentCoroutineContext().ensureActive()
+            throw IOException("socket closed", cancelled)
+        }
+    }
+
+    /**
+     * Joins every write [writeFrameUnless] handed off. Bounded only after [close]: that is what ends a write
+     * the peer stopped draining.
+     */
+    suspend fun awaitWritesSettled() {
+        detachedWrites.children.toList().joinAll()
+    }
 
     @Suppress("ReturnCount", "SwallowedException")
     suspend fun readFrame(): FrameReadResult =
@@ -212,6 +280,9 @@ class ControlSocket internal constructor(
     override fun close() {
         runCatching { socket.shutdownOutput() }
         runCatching { socket.close() }
+        // Writes still queued behind [writeLock] for a connection that no longer exists (ADR-031 §2). The
+        // one already inside a blocking write is ended by the two calls above, not by this.
+        detachedWriteScope.cancel()
     }
 
     /**
@@ -230,6 +301,8 @@ class ControlSocket internal constructor(
     }
 
     companion object {
+        private const val ABANDONED = "control lifetime retired: write abandoned"
+
         /**
          * CLAUDE.md rule 10 / PROTOCOL §1: `TCP_NODELAY` so clock-sync PING/PONG is not held by
          * Nagle. OS-level keepalive is best-effort; the application PING/PONG (2 s / 6 s,

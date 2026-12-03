@@ -13,8 +13,9 @@ import java.util.concurrent.ConcurrentHashMap
  * Extracted from [ControlSessionManager] without a change in behaviour (PR #27 review: the class had
  * crossed detekt's `LargeClass` bound, and the repository's rule is to extract a cohesive piece rather
  * than raise the bound). It is the Android counterpart of iOS's `PingRequestRegistry`. Who may answer
- * a waiter is still decided where the `PONG` is admitted — the read loop's connection binding and
- * [ControlSessionManager]'s plausibility guard — before [complete] is ever called.
+ * a waiter is still decided where the `PONG` is admitted — the read loop's connection binding, then
+ * [ControlKeepalive.onPong]'s plausibility guard and `PingLedger` correlation (ADR-031 §3) — before
+ * [complete] is ever called. [ControlKeepalive] owns the one instance per manager.
  */
 internal class PingWaiters {
     private val pending = ConcurrentHashMap<Long, CompletableDeferred<ClockSync.Sample>>()

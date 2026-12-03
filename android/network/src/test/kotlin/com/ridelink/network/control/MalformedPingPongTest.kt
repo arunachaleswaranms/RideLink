@@ -13,6 +13,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 import kotlinx.serialization.json.longOrNull
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.Test
@@ -124,13 +125,26 @@ class MalformedPingPongTest {
                 }
 
                 val before = sut.diagnostics.value.rttMs
-                val t1 = monotonicNowUs()
+                // STATUS §4 problem 158 (ADR-031 §3): a valid PONG is one that *answers a PING the SUT
+                // sent*. This used to send a PONG answering nothing and expect it to count — the defect a
+                // peer used to keep a session alive without reading. Answer the SUT's own PING instead.
+                val ping =
+                    withTimeout(5_000) {
+                        var found: Envelope? = null
+                        while (found == null) {
+                            val read = fake.readFrame()
+                            assertIs<FrameReadResult.Frame>(read)
+                            if (read.envelope.type == "PING") found = read.envelope
+                        }
+                        found
+                    }
+                val t1 = ping.payload["t1_mono_us"]!!.jsonPrimitive.long
                 val validPong =
                     JsonObject(
                         mapOf(
                             "t1_mono_us" to JsonPrimitive(t1),
-                            "t2_mono_us" to JsonPrimitive(t1 + 1_000),
-                            "t3_mono_us" to JsonPrimitive(t1 + 2_000),
+                            "t2_mono_us" to JsonPrimitive(5_000L),
+                            "t3_mono_us" to JsonPrimitive(5_000L),
                         ),
                     )
                 fake.writeFrame(envelope("PONG", sessionId, validPong, fakeSeq))

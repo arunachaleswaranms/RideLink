@@ -813,14 +813,30 @@ class SessionCoordinator(
      * its own object — no counter is invented, because the reference itself already answers "whose?"
      * exactly (ADR-024 Amendment A3's lesson, at the session layer).
      *
+     * **Local termination never waits on the peer** (STATUS §4 problem 158, ADR-031 §1). Three of the
+     * synchronous steps exist for that alone, and their order is the point:
+     *
+     * - [ControlSessionManager.beginShutdown] retires the session's authority first: the authenticated
+     *   record is retired (every relay write still waiting on the peer returns at once, and nothing
+     *   new can be written), the lifetime is latched against any late promotion, activation or
+     *   reconnect, transfers and synchronised playback retire through the `LinkLost(USER_ENDED)` it
+     *   announces, and the courtesy `BYE` and the close of the socket are *started* — bounded by the
+     *   1 s deadline and running in parallel with everything below;
+     * - the voice controller is told to stop **after** that, so its closing `VOICE_STATE` is refused at
+     *   the relay rather than written, and capture release cannot queue behind a write the peer is
+     *   not draining — it begins on the controller's own consumer immediately;
+     * - the session runtime is cancelled here too, so its collectors, discovery flows and sends stop
+     *   now rather than after the awaits below.
+     *
      * The asynchronous half then, in order:
      *
-     * 1. **releases capture and awaits it**, then stops the foreground service if — and only if —
-     *    the release is proven (problem 32; a `TimedOut` must never be read as proof);
-     * 2. **cancels and joins** everything this session launched. `cancelAndJoin`, never `cancel`:
-     *    cancellation is a request, and `NsdDiscoveryController`'s `awaitClose` handlers — where
-     *    mDNS is actually unregistered — run after it. Joining is the proof;
-     * 3. **shuts the control plane down**, which writes the `BYE`, closes the socket and the
+     * 1. **awaits capture release**, then stops the foreground service if — and only if — the release
+     *    is proven (problem 32; a `TimedOut` must never be read as proof);
+     * 2. **joins** everything this session launched. Cancellation is a request, and
+     *    `NsdDiscoveryController`'s `awaitClose` handlers — where mDNS is actually unregistered — run
+     *    after it. Joining is the proof, and with authority retired nothing in the runtime can still be
+     *    waiting on the peer;
+     * 3. **shuts the control plane down**: joins the bounded `BYE`/close already under way, closes the
      *    listener, and un-latches the manager for reuse.
      *
      * Only when all three have returned may `TeardownComplete` be emitted, and [SessionTeardownOwner]
@@ -847,6 +863,11 @@ class SessionCoordinator(
         sessionRuntime = null
         val endingControlPlane = controlPlaneStarted
         controlPlaneStarted = false
+        // ADR-031 §1, in this order: authority, then the microphone, then everything else the session
+        // launched — none of it waiting on the peer. See this function's doc for why the order matters.
+        if (endingControlPlane) controlSessionManager.beginShutdown()
+        endingVoice?.stop()
+        endingRuntime?.job?.cancel()
 
         return teardown.retire {
             // Ending a lifetime can enqueue an exact-volume restore or a Mode D resume. It belongs

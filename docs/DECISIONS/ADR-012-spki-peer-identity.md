@@ -599,6 +599,18 @@ and 12 on iOS, three of them also on iOS's idempotency assertion. After: both pl
 review's own fuzz harness reports 0 divergent and 0 non-idempotent outputs on 355 799 inputs (its three
 sets plus a fresh 150 000), with the generator's Python transcription agreeing with both.
 
+## Amendment A8 — 1 December 2026 — End Session gets what revocation got, without revocation (STATUS §4 problem 158)
+
+A6 made **revocation** retire authority before offering a bounded `BYE`. **End Session** now does the
+same, by [ADR-031](ADR-031-local-termination-never-waits-on-the-peer.md): it reuses A6's
+`writeFinalFrameAndClose` (the same 1 s deadline, the same close-never-waits semantics) and the
+`LinkLost` boundary that transfers and synchronised playback retire on, but not `PeerRevocation` or
+`CandidateGate.revoke` — ending a session is not forgetting a peer, and **the trusted-peer record is
+never touched by it**. Two consequences for A6 itself: the record a revocation retires now also
+abandons every relay write still waiting on the forgotten peer (ADR-031 §2), and when a revocation races
+End Session exactly one of them announces the boundary — whichever retired the authenticated record.
+No wire change.
+
 ## Amendment A10 — 3 December 2026 — integration: Forget is offered in `IDLE` only, its outcome is memory first, and promotion re-proves the pin once
 
 **Context.** The security remediation (Amendments A3–A9; SEC-001 to SEC-012) was developed from `4104e81` in

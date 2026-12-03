@@ -66,6 +66,48 @@ private final class SingleResumeContinuation<T: Sendable>: @unchecked Sendable {
     }
 }
 
+/// Resumes a `Bool` continuation exactly once, whichever of several racing sources gets there first — and
+/// remembers a result that arrived before the continuation was installed.
+private final class SingleResumeOutcome: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Bool, Never>?
+    private var early: Bool?
+    private var done = false
+
+    func install(_ continuation: CheckedContinuation<Bool, Never>) {
+        lock.lock()
+        if done {
+            lock.unlock()
+            return
+        }
+        if let early {
+            done = true
+            lock.unlock()
+            continuation.resume(returning: early)
+            return
+        }
+        self.continuation = continuation
+        lock.unlock()
+    }
+
+    func resume(_ value: Bool) {
+        lock.lock()
+        guard !done else {
+            lock.unlock()
+            return
+        }
+        guard let continuation else {
+            if early == nil { early = value }
+            lock.unlock()
+            return
+        }
+        done = true
+        self.continuation = nil
+        lock.unlock()
+        continuation.resume(returning: value)
+    }
+}
+
 /// One control-plane connection, framed per the rules above and protected by whatever transport
 /// the `ControlChannel` that produced it established — TLS 1.3 in production.
 ///
@@ -80,6 +122,11 @@ public final class ControlConnection: @unchecked Sendable {
     private let queue: DispatchQueue
     private let securityLock = NSLock()
     private var attachedSecurity: (any ChannelSecurity)?
+    /// Writes this connection started on its own behalf and may no longer be awaited by anyone
+    /// (STATUS §4 problem 158, ADR-031 §2). Joined by `awaitWritesSettled`, which `close` makes bounded.
+    private let ownedWritesLock = NSLock()
+    private var ownedWrites: [UInt64: Task<Bool, Never>] = [:]
+    private var nextOwnedWrite: UInt64 = 0
 
     /// Non-nil on every production connection. Nil only on the test-only plaintext fixture.
     /// Populated by the `ControlChannel` once the transport handshake has completed, which is the
@@ -260,6 +307,77 @@ public final class ControlConnection: @unchecked Sendable {
             return first ?? false
         }
     }
+
+    /// STATUS §4 problem 158 (ADR-031 §2): `writeFrame`, unless `retirement` fires first — **the caller's wait
+    /// ends then, whatever the peer is doing.** `retirement` is a control lifetime's signal
+    /// (`AuthenticatedConnection.retirement`), so once local authority over a connection is withdrawn nothing
+    /// that wrote on its behalf is still waiting on that connection's peer.
+    ///
+    /// A send completes only when `Network.framework` reports the content processed, which a peer that stops
+    /// reading can postpone indefinitely, and nothing about the awaiting task can end it — so a voice
+    /// controller whose closing `VOICE_STATE` had not drained could not finish stopping, and a session task
+    /// parked in a relay send could not be joined. Here the send runs as one of this connection's owned writes
+    /// (`startOwnedWrite`), and the caller waits on whichever of it, `retirement` and its own cancellation comes
+    /// first. An abandoned send is not lost track of: `close` ends it and `awaitWritesSettled` joins it.
+    /// Mirrors Android's `ControlSocket.writeFrameUnless`.
+    func writeFrame(_ envelope: Envelope, unless retirement: LifetimeRetirement) async throws {
+        guard !retirement.isRetired else { throw ControlTransportError.writeFailed(Self.abandoned) }
+        let write = startOwnedWrite(envelope)
+        let box = SingleResumeOutcome()
+        let written: Bool = await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                box.install(continuation)
+                let token = retirement.onRetire { box.resume(false) }
+                Task {
+                    let ok = await write.value
+                    retirement.cancel(token)
+                    box.resume(ok)
+                }
+            }
+        } onCancel: {
+            box.resume(false)
+        }
+        guard written else { throw ControlTransportError.writeFailed(Self.abandoned) }
+    }
+
+    /// Starts `envelope`'s write as one of this connection's owned writes and returns it; it ends when the
+    /// write does or when `close` fails it. Used by `writeFrame(_:unless:)` and by the keepalive, whose `PING`
+    /// write is never awaited by the loop that issues it.
+    @discardableResult
+    func startOwnedWrite(_ envelope: Envelope) -> Task<Bool, Never> {
+        ownedWritesLock.lock()
+        nextOwnedWrite += 1
+        let id = nextOwnedWrite
+        let task = Task { [weak self] () -> Bool in
+            guard let self else { return false }
+            let ok = (try? await self.writeFrame(envelope)) != nil
+            self.forgetOwnedWrite(id)
+            return ok
+        }
+        ownedWrites[id] = task
+        ownedWritesLock.unlock()
+        return task
+    }
+
+    private func forgetOwnedWrite(_ id: UInt64) {
+        ownedWritesLock.lock()
+        ownedWrites.removeValue(forKey: id)
+        ownedWritesLock.unlock()
+    }
+
+    /// Joins every owned write still running. Bounded only after `close`: that is what ends a send the peer
+    /// never drained.
+    func awaitWritesSettled() async {
+        for write in snapshotOwnedWrites() { _ = await write.value }
+    }
+
+    private func snapshotOwnedWrites() -> [Task<Bool, Never>] {
+        ownedWritesLock.lock()
+        defer { ownedWritesLock.unlock() }
+        return Array(ownedWrites.values)
+    }
+
+    private static let abandoned = "control lifetime retired: write abandoned"
 
     private func send(_ data: Data) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in

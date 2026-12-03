@@ -65,7 +65,7 @@ sync, playback commands, queue replication, catalogue manifests and transfer neg
 | `MAX_QUEUE_ITEMS` | **1 000** — the shared queue's cap, §9 ([ADR-024 §6](DECISIONS/ADR-024-synchronized-playback-integration.md)) |
 | `MAX_WIRE_INT` | **9 007 199 254 740 991** (2^53 − 1) — every `uint64` field's bound, §5 |
 | `MAX_JSON_NESTING_DEPTH` | **16** — the most containers (objects or arrays) enclosing any point of a frame, the envelope object counting as 1. The deepest v1 frame is `STATE_SNAPSHOT` at 5 (`payload.queue.items[]{…}`) ([ADR-006 Amendment A1](DECISIONS/ADR-006-json-control-encoding.md#amendment-a1--26-november-2026--a-nesting-depth-bound-before-parsing)) |
-| Keepalive | `PING` every 2 s; peer declared lost after 6 s of silence. The bound holds while a write on the same connection is stalled: the loss decision never waits for a write, and a network-loss retirement shuts the TCP send direction before it closes, so no `close_notify` is sent on that path. Local behaviour; no wire change ([ADR-007 Amendment A3](DECISIONS/ADR-007-control-channel-over-tcp-tls.md), STATUS §4 problem 137) |
+| Keepalive | `PING` every 2 s; peer declared lost after 6 s without an **accepted** `PONG` — one answering a `PING` this side sent on this connection within the last 6 s, each accepted once (§6, [ADR-031 §3](DECISIONS/ADR-031-local-termination-never-waits-on-the-peer.md)). One keepalive `PING` is in flight at a time, its timeout bounds the whole round trip (write included), and judging liveness never waits on its write. The bound therefore holds while a write on the same connection is stalled; a network-loss retirement shuts the TCP send direction before it closes ([ADR-007 Amendment A3](DECISIONS/ADR-007-control-channel-over-tcp-tls.md), STATUS §4 problem 137), and since [ADR-012 Amendment A6](DECISIONS/ADR-012-spki-peer-identity.md) every Android close does, so Android sends no `close_notify` on any ending. Local behaviour; no wire change |
 | `HELLO` exchange deadline | **6 s** from the end of the TLS handshake to a complete `HELLO`/`HELLO_ACK` exchange, on both sides; the connection is then closed. The same silence rule as the keepalive, applied before the keepalive exists. It bounds `HELLO` only; the §4.5 pairing wait that follows has its own deadline (below). Local behaviour; no wire change ([ADR-007 Amendment A2](DECISIONS/ADR-007-control-channel-over-tcp-tls.md), STATUS §4 problem 103) |
 | TLS handshake deadline | **5 s** for the *whole* handshake, accepted or dialled — not per read, which a host trickling one byte at a time defeats. The connection is then closed ([ADR-030 §1](DECISIONS/ADR-030-unauthenticated-connection-admission.md)) |
 | Unauthenticated connections held | at most **8** at once and **2 per remote address**, in each of two stages: TLS handshake → `accept()`, and `HELLO` → duplicate resolution. Beyond either bound a new connection is closed on arrival, never queued. A handshaken connection no `accept()` caller takes within **5 s** is closed (ADR-030 §1, §4) |
@@ -699,6 +699,18 @@ peer reading. A peer that never receives the `BYE` sees the connection close ins
 link-loss handling applies; against a revoked peer that reconnect is refused at the trust gate.
 No wire change: the frame, its fields and its reasons are unchanged.
 
+**Local session termination never depends on the peer** ([ADR-031](DECISIONS/ADR-031-local-termination-never-waits-on-the-peer.md),
+STATUS §4 problem 158). When the local user ends a session (`BYE user_ended`/`shutdown`), the sender
+first retires its own authority — synchronously, before anything can wait: the authenticated
+connection's writes still waiting on the peer are abandoned, nothing new may be written as that
+session, every frame read afterwards is refused as unauthenticated, transfer authorisation (bulk
+tokens) stops validating, no reconnect may reactivate it, and its microphone capture is released
+without waiting on any write. Only then is the `BYE` offered, under the same 1 s bound, in parallel with
+the local teardown. Consequently the voice plane's own `VOICE_STATE { state: "closed" }` is **not** sent
+when a session ends this way — the `BYE` carries the ending, and §7.8's `BYE` row tears down the
+peer's voice. Ending a session is not revoking a peer: the trusted-peer record is untouched. No wire
+change.
+
 ---
 
 ## 5. Playback commands
@@ -832,6 +844,16 @@ Estimator, outlier rejection and the EWMA are specified in
 `t1` unchanged, and report receive and send instants separately.** Collapsing `t2`/`t3` into one
 timestamp would fold the responder's processing delay into the offset estimate — which is
 precisely the error the four-timestamp form exists to cancel.
+
+**A `PONG` is evidence only of the `PING` it answers** ([ADR-031 §3](DECISIONS/ADR-031-local-termination-never-waits-on-the-peer.md),
+STATUS §4 problem 158). The receiver of a `PONG` refreshes §1's keepalive liveness, feeds its RTT window
+and completes a waiting clock sample **only** when the echoed `t1_mono_us` matches a `PING` it sent **on
+this connection** within the last **6 s**, and it consumes the match: an unsolicited, duplicate,
+replayed, stale or other-connection `PONG` proves nothing and is dropped (and counted). The 6 s is held
+whether or not the sender's own wait for that answer (2 s keepalive, 3 s clock burst) has already timed
+out, so a slow-but-live link still proves itself. A sender never puts the same `t1` on two `PING`s in
+flight. Nothing on the wire changes — this is why §6 has always required `t1` to be echoed unchanged —
+and the rule is pinned on both platforms by `protocol/vectors/keepalive/`.
 
 `METRICS` (every 10 s, diagnostics only — FR-023):
 
@@ -1144,7 +1166,7 @@ one voice session per control session, and exactly one owner of it.
 | control reconnect succeeds, returning to `RIDE_ACTIVE` | voice is rebuilt as a **fresh negotiation** with a new `voice_session_id`. A stale ICE candidate or answer from before the loss cannot apply (§7.2) |
 | `BYE` | media torn down as above, and not rebuilt. `BYE` leads to `ENDING`, which is the state that releases the audio session (ARCHITECTURE §3 rule 3) |
 | pairing or security failure | voice can never have been alive: the trust gate never opened, so no `VOICE_*` frame was ever accepted (§7.1) |
-| `ENDING` | ARCHITECTURE §3 rule 3 — this is the only state that releases the audio session |
+| `ENDING` | ARCHITECTURE §3 rule 3 — this is the only state that releases the audio session. When this side's user ends the session, its control authority is retired **first** (§4.6, ADR-031), so the stop's own `VOICE_STATE { closed }` is refused locally rather than written, and capture release never waits on the peer reading |
 
 A **deliberate** teardown — End Voice, or `ENDING` — releases the local audio track, the remote
 track, the peer connection, the ICE state, the capture device and the audio-session configuration,
@@ -1544,6 +1566,7 @@ incompatibility a laptop-side test failure instead of a roadside mystery
 | `ulid-identifiers/*.json` | every ULID identifier kind (§2's "ULIDs mean ASCII too": `manifest_id`, `transfer_id`, `queue_item_id`, and `TRANSFER_OFFER`'s `transfer_id` through the codec): canonical and boundary values ⇒ valid; lowercase, I/L/O/U, wrong length, trailing LF, CRLF, fullwidth, look-alike, combining-mark, NUL, space and U+212A KELVIN SIGN values ⇒ refused |
 | `display-name/*.json` | §4.5's display-name rule ([ADR-012 Amendments A5 and A7](DECISIONS/ADR-012-spki-peer-identity.md)): raw name ⇒ sanitised name, compared scalar by scalar — removals, space mapping, collapse and trim, the 64-scalar limit, and no Unicode normalisation |
 | `transfer-admission/*.json` | §8.2's local admission of an offered file and the receive byte budget ([ADR-023 Amendment A8](DECISIONS/ADR-023-bulk-transfer-session-binding.md)) |
+| `keepalive/*.json` | §6's `PONG` correlation ([ADR-031 §3](DECISIONS/ADR-031-local-termination-never-waits-on-the-peer.md)), step by step: a held `PING` matched once and its duplicate refused, unsolicited and near-miss `t1`s refused without consuming anything, a late answer inside 6 s accepted and one microsecond past it refused, same-microsecond `t1`s bumped, out-of-order answers, a connection boundary forgetting everything, expiry and the 32-entry bound. Not a wire message — pinned because both phones must accept exactly the same answers as liveness |
 | `connection-admission/*.json` | ADR-030's local admission rules, step by step: §4.5's pairing rate limit (sliding window, a refusal not recorded, independent addresses, eviction when full), the unauthenticated-connection bound (8 total, 2 per address, release), the pre-authentication frame budget (16), explicit pairing mode's permission and window (ADR-030 Amendment A2), and which refused handshakes reach the user's screen (ADR-012 Amendment A3). Not wire messages — pinned because both phones must refuse, and alert, exactly the same things |
 | `clock/*.json` | given 11 `(t1,t2,t3,t4)` samples with injected outliers ⇒ expected offset/rtt/jitter |
 | `drift/*.json` | ARCHITECTURE §7.3's ladder as `(state, drift, route_state) -> (action, state)`: the 24/25/119/120/121/1999/2000/2001 boundaries in both signs, plus whole series where hysteresis, the 3-seeks-in-60 s budget and route-transition suspension become visible at all |

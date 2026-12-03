@@ -24,6 +24,66 @@ further down (end the session first, then forget on both phones), plus one check
 has stopped reading — remains proven at the control plane by `NonCooperativeRevocationTest` /
 `NonCooperativeRevocationTests` (real TLS), and its End Session half is Phase 4A's manual step 2, which stands.
 
+## Phase 5B.1 acceptance review — stopping transmission never waits on the network — STATUS problem 164 (2 December 2026)
+
+ADR-021 Amendment A10. The stop cases were written first and run against the unmodified sources; the last
+column is what they reported. Android class / iOS class.
+
+| Area | Test | Proves | Detected the defect |
+|---|---|---|---|
+| PTT release, Mute, under a stalled write | `TransmissionStopUnderStalledWriteTest` (4) / `TransmissionStopUnderStalledWriteTests` (4) | real TLS 1.3, the real relay, a trusted peer that stopped reading, the voice consumer parked ≥ 1 s in the press's own `VOICE_STATE`: a **PTT release** and a **Mute** (PTT held) disable the outbound track within 100 ms — Android before the call returns — with the consumer still parked, the session still authenticated and the capture device untouched; under **Mode A** Mute does the same and backgrounding (a PTT "release") does **not** cut continuous transmission; when the parked write finally completes nothing re-enables the track, the release's `VOICE_STATE` (`mic_muted: true`) reaches the peer, and ordinary press/release still work | pre-fix: the three stop cases red on both platforms — track enabled 3.7–3.9 s (Android) / 4.6–4.9 s (iOS) after the stop, ended only by the keepalive verdict; the catch-up case green on both (compatibility half) |
+| The orderings timing cannot force, and late inputs | `VoiceControllerTransmissionStopTest` (3) / `VoiceControllerTransmissionStopTests` (3) | with the consumer parked by the recording transport: a release offered **during** the press's own track enable leaves the track silent; a release the mailbox coalesces away under a re-press leaves the track silent while parked (the fast path never enables) and transmitting once the consumer catches up; after the controller has shut down (End Session), a late PTT press, un-mute, peer `VOICE_STATE`, engine callback or Start enables nothing, sends nothing and reopens nothing | pre-fix: the two ordering cases red on both platforms; a mutant without the consumer's re-assertion turns the coalesced re-press case red on both; the late-input case is a guard for the new producer-side path |
+| Projection input | `IntercomCommandMailboxTest` / `IntercomCommandMailboxTests` — `pending is the poll order and removes nothing` | `pending` is exactly what `poll` drains, in order, and reading it changes nothing | — (new accessor) |
+
+**Measured here:** the outbound track's enabled flag on a fake engine, separately from the control message
+that announces it. **Not measured:** that the peer stops hearing this phone (no real media path between two
+phones in any automated test). **MANUAL REQUIRED (DEFERRED — HARDWARE NOT AVAILABLE for the pair):**
+
+1. **PTT release against a peer that has stopped reading.** As Phase 5B.1 manual 1, but release PTT (and,
+   separately, tap Mute) instead of End: B must stop hearing A within a fraction of a second while the session
+   is still shown connected; record how long B still hears A.
+
+## Phase 5B.1 secure session termination and keepalive — STATUS problem 158 (1 December 2026)
+
+ADR-031 (and ADR-026 A1, ADR-012 A8, ADR-007 A5). Every network case runs over real TLS 1.3 with real
+identity keys and a real monotonic clock (the phone under test's clock slowed tenfold where its own
+keepalive must not end the session inside the measured window). Android class / iOS class. The last column
+is what the same tests reported when run against the **unmodified pre-fix sources** (a scratch copy of the
+working tree taken before any change; the tests marked † use only APIs that existed then).
+
+| Area | Test | Proves | Detected the defect |
+|---|---|---|---|
+| End Session (b) | † `StalledPeerTerminationTest` / `StalledPeerTerminationTests` (2 each) | with a peer that neither reads nor writes and a session coroutine parked in a stalled relay write (Phase 5A probe B1), End Session releases that writer within 500 ms — inside the 1 s `BYE` deadline — retires authority, closes the socket, and announces exactly one `LinkLost(USER_ENDED)` naming the ended generation | pre-fix: both red on both platforms (writer still blocked at 500 ms; no boundary at all) |
+| End Session, end to end | † `SessionCoordinatorNonCooperativeEndTest` (Android) | the real `SessionCoordinator`, real control manager and real voice relay over Conscrypt TLS; intercom started; the peer stops reading; traffic stalls the send path; PTT parks the voice consumer in a `VOICE_STATE`; **End**: authority retired on return, capture released < 500 ms, the transfer/playback boundary announced, foreground service stopped once, `IDLE` reached, trusted peer still stored | pre-fix: red — capture still open at 500 ms, authority not retired, no boundary, `IDLE` not reached in 5 s |
+| End Session, fix shape | `AuthoritativeSessionTerminationTest` (9) / `AuthoritativeSessionTerminationTests` (8) | synchronous retirement (generation reported, live generation and peer SPKI null, `currentAuthGeneration` unchanged); a voice controller parked in a stalled send releases capture as soon as authority is retired and its closing `VOICE_STATE` is refused, not written; End racing a transport failure announces exactly one boundary (12 / 8 rounds, plus the deterministic reverse ordering); repeated and concurrent End sends one `BYE` and announces once; a promotion after End and a ladder started after End cannot reactivate it; End during a reconnect stops the ladder; a cooperative peer gets the `BYE` and a later legitimate session authenticates with a fresh generation; a bulk token stops validating the instant End retires the session; the record slot/box refuses and retires a late install | — (post-fix API) |
+| Keepalive (a1, a2) | † `KeepaliveLivenessTest` (6) / `KeepaliveLivenessTests` (5) | a peer that never answers is lost (~6–7 s); **unsolicited** `PONG`s and **one valid `PONG` replayed** no longer keep it alive; (Android) a keepalive `PING` stuck behind a stalled write no longer wedges detection; matched `PONG`s keep the session; a `PONG` later than the waiter's timeout but inside 6 s (2.5 s Android, 4 s iOS) still keeps a live link | pre-fix: unsolicited, replay and (Android) wedge red on both platforms; never-answered, matched and delayed green on both — the compatibility half |
+| `PONG` correlation | `PingLedgerVectorTest` / `PingLedgerVectorTests` over `vectors/keepalive/` (13 cases, independent Python generator) | the pure rule both phones apply: matched once, duplicates/replays/unsolicited/near-miss refused, 6 s inclusive retention, bumping, out-of-order, clear, expiry, 32-entry bound | — (new table) |
+| Updated tests | `MalformedPingPongTest[s]`, `RetiredSessionProvenanceTest[s]` (one case each) | the "valid `PONG`" now answers a `PING` the phone under test actually sent | these two cases encoded the defect (a `PONG` answering nothing counted) and were the only existing tests to fail after the fix; updated, not deleted |
+| Phase 4A | `NonCooperativeRevocationTest[s]`, `PeerRevocationTest[s]` (unchanged) | revocation still never waits on the forgotten phone; the cooperative cases still pass | — (still green) |
+
+**Not automated, recorded honestly:** iOS `SessionCoordinator.retireSession` (app target, no test bundle —
+STATUS §4 problem 22); its exact sequence — `retireAuthority()`, `requestStop()`, `shutdown()` in parallel,
+voice shutdown — is what the iOS voice case above runs against real components. The JVM's Conscrypt
+stands in for Android's own TLS stack; over the JDK's SunJSSE, `close()` behind a stalled writer was
+measured to wait ~4.8 s (only `IDLE` waited; capture, authority and the boundary did not).
+
+**MANUAL REQUIRED (the pair is DEFERRED — HARDWARE NOT AVAILABLE; the Android rows can run on the OnePlus
+against a second Android phone).** Record results in `docs/test-results/`.
+
+1. **End Session against a peer that has stopped reading, with the intercom live.** On B, a debug build
+   that stops reading its control connection (or a phone frozen in the debugger) while connected; on A,
+   start the intercom, hold PTT, then tap End. Expect: A's microphone indicator off and the ride
+   notification gone within about a second; A back at the idle screen within about a second; B's paired
+   status still present on A.
+2. **End Session against a reading peer.** B normal; on A tap End: B shows the session ended (not
+   "reconnecting") at once; reconnecting from either phone afterwards authenticates without a code.
+3. **Keepalive against a frozen peer.** Freeze B mid-session without ending it; A should show the link
+   lost within about 8 s and begin reconnecting.
+4. **Slow link.** Over a congested hotspot (round trips of 2–5 s), the session must stay connected.
+5. **Does the peer stop hearing A?** With B listening on the helmet unit and A in Mode A (open mic), tap
+   End on A and record how long B still hears A. This is the only measurement that can support a claim
+   about the peer's audio; none exists today.
+
 ## Phase 4B cross-platform protocol consistency — display names, ULID identifiers, parser differences (1 December 2026)
 
 P1 (ADR-012 Amendment A7), P2 (PROTOCOL §2 "ULIDs mean ASCII"), P3 (ADR-006 Amendment A2, documentation

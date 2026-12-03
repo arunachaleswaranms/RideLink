@@ -5,6 +5,7 @@ import com.ridelink.core.audiopolicy.IntercomAction
 import com.ridelink.core.audiopolicy.IntercomCommandMailbox
 import com.ridelink.core.audiopolicy.IntercomInput
 import com.ridelink.core.audiopolicy.IntercomMode
+import com.ridelink.core.audiopolicy.IntercomOutcome
 import com.ridelink.core.audiopolicy.IntercomPolicy
 import com.ridelink.core.audiopolicy.IntercomTransmission
 import com.ridelink.core.audiopolicy.SpeechActivity
@@ -281,6 +282,13 @@ class VoiceController(
      * has finished running, whether or not it produced a [VoiceAction.ReleaseLocalAudio].
      */
     private val pendingStopCompletions = mutableListOf<CompletableDeferred<Unit>>()
+
+    /**
+     * The one owner of writes to the outbound track's enabled state (STATUS §4 problem 164, ADR-021 Amendment
+     * A10): a stop silences the track on its producer's stack, never behind this consumer's network writes.
+     */
+    private val trackGate =
+        OutboundTrackGate(engine) { synchronized(mailboxLock) { projectedTransmissionLocked().micMutedForWire } }
 
     /** Testing seam: proves a timed-out [stopAndAwaitRelease] waiter does not leak (Issue 10). */
     internal val pendingStopCompletionCount: Int
@@ -595,8 +603,19 @@ class VoiceController(
      */
     private fun offerIntercom(input: IntercomInput) {
         synchronized(mailboxLock) { intercomMailbox.offer(input) }
+        // STATUS §4 problem 164: a stop takes effect here, before the consumer — which may be parked in a
+        // network write — ever sees it.
+        trackGate.silenceIfClosed()
         doorbell.trySend(Unit)
     }
+
+    /**
+     * The gate as it will stand once the consumer has drained the intercom mailbox: [transmission] with every
+     * held input reduced over it in the consumer's own order. Exact, because [drainMailboxes] polls and
+     * reduces in one critical section. Guarded by [mailboxLock].
+     */
+    private fun projectedTransmissionLocked(): TransmissionState =
+        intercomMailbox.pending().fold(transmission) { gate, input -> IntercomTransmission.reduce(gate, input).state }
 
     /**
      * Drains **both** mailboxes to empty on each wake, intercom commands first.
@@ -607,7 +626,14 @@ class VoiceController(
      */
     private suspend fun drainMailboxes() {
         while (true) {
-            val command = synchronized(mailboxLock) { intercomMailbox.poll() }
+            // Polled and reduced in one critical section, so [projectedTransmissionLocked] can never see an
+            // input that has left the mailbox but not yet reached [transmission] (STATUS §4 problem 164).
+            val command =
+                synchronized(mailboxLock) {
+                    intercomMailbox.poll()?.let { input ->
+                        IntercomTransmission.reduce(transmission, input).also { transmission = it.state }
+                    }
+                }
             if (command != null) {
                 applyIntercom(command)
             } else {
@@ -631,18 +657,14 @@ class VoiceController(
      *
      * The resulting actions are turned into ordinary [VoiceInput]s — `MuteRequested` and
      * `ModeSelected` — rather than reaching the engine directly, so every effect on the media plane
-     * still goes through `VoiceNegotiation`'s generation guard and through the one bounded queue. There
-     * is deliberately no second path to `engine.setMicrophoneMuted`.
+     * still goes through `VoiceNegotiation`'s generation guard and through the one bounded queue. Every
+     * write of the track itself goes through [OutboundTrackGate] — a stop on its producer's stack, everything
+     * else from here — and nothing there can open a gate the table has not opened (STATUS §4 problem 164).
      */
-    private suspend fun applyIntercom(input: IntercomInput) {
-        // Read and write in one critical section: `transmission` is only ever mutated here, on the
-        // single consumer, but `publishDiagnostics` reads it and a split read/modify/write would be a
-        // gap for no benefit. Every operation inside is in-memory, so the lock is never held across a
-        // suspension point.
-        val outcome =
-            synchronized(mailboxLock) {
-                IntercomTransmission.reduce(transmission, input).also { transmission = it.state }
-            }
+    private suspend fun applyIntercom(outcome: IntercomOutcome) {
+        // `outcome` was reduced and `transmission` written in the same critical section that polled the
+        // input ([drainMailboxes]): `transmission` is only ever mutated there, on the single consumer, and
+        // `publishDiagnostics` and [projectedTransmissionLocked] read it.
         for (action in outcome.actions) {
             when (action) {
                 // The gate's absolute value is what reaches the negotiation table (below), not this
@@ -675,6 +697,10 @@ class VoiceController(
         // stale `mic_muted` on the wire. Applying in place is what makes the first `VOICE_STATE` after a
         // policy change carry that policy.
         apply(VoiceInput.MuteRequested(outcome.state.micMutedForWire))
+        // STATUS §4 problem 164: a stop's producer may have silenced the track behind this consumer's back, and
+        // the mailbox may then have coalesced that stop away under a fresh press — which leaves the table's
+        // `micMuted` unchanged and so produces no `SetMicrophoneMuted` above. Re-assert the decision.
+        if (trackGate.isOverridden) trackGate.write(synchronized(mailboxLock) { transmission.micMutedForWire })
         publishDiagnostics()
     }
 
@@ -790,12 +816,14 @@ class VoiceController(
                 )
             }
             VoiceAction.DrainQueuedCandidates -> drainCandidates()
-            is VoiceAction.SetMicrophoneMuted -> engine.setMicrophoneMuted(action.muted)
+            is VoiceAction.SetMicrophoneMuted -> trackGate.write(action.muted)
             VoiceAction.StopMediaTransport -> stopMediaTransport()
             VoiceAction.ReleaseLocalAudio -> {
                 // Order: media factory and capture device first, then the platform audio session.
                 // Releasing the session while WebRTC still holds `AudioRecord` leaves the route in
                 // a state neither side owns.
+                // No producer may write the track from here on: `release()` disposes it (problem 164).
+                trackGate.trackReleasing()
                 engine.release()
                 audioSession.close()
                 // And the gate closes with it, so a later reopen cannot resume a stale press.
@@ -846,6 +874,8 @@ class VoiceController(
         block: suspend () -> Result<Unit>,
     ) {
         if (startedGeneration != voiceSessionId) {
+            // `start` enables the track it builds, so from here a stop must silence it (problem 164).
+            trackGate.engineStarting()
             engine
                 .start(
                     VoiceEngineConfig(
@@ -861,7 +891,7 @@ class VoiceController(
             // Pushing the gate's current value here — on every engine start, including a reconnect
             // rebuild — is what makes the track's state a consequence of the policy rather than of a
             // constructor default. Idempotent: the engine just sets a boolean.
-            engine.setMicrophoneMuted(synchronized(mailboxLock) { transmission.micMutedForWire })
+            trackGate.write(synchronized(mailboxLock) { transmission.micMutedForWire })
             if (rebuildCount == 0 && diagnosticsPollJob == null) startDiagnosticsPolling()
         }
         block()

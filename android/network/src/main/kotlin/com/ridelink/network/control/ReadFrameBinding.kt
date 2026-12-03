@@ -1,6 +1,8 @@
 package com.ridelink.network.control
 
 import com.ridelink.core.model.SessionId
+import com.ridelink.core.protocol.Envelope
+import kotlinx.coroutines.Job
 
 /**
  * One authenticated connection and the generation that owns it (ADR-024 Amendment A7).
@@ -10,11 +12,80 @@ import com.ridelink.core.model.SessionId
  * [ControlSessionManager.activateAuthenticatedSession] and discarded whole at the session boundary
  * — it is never mutated, so there is no ordering in which a socket could be seen as authenticated
  * under a generation that is not the one its own activation assigned.
+ *
+ * **Its one transition is retirement** (STATUS §4 problem 158, ADR-031 §2). [retire] is called by
+ * whatever discards the record — a link loss, a `BYE`, a revocation, End Session — and every write made
+ * through [write] that is still waiting on the peer returns at that instant, failed. Local authority is
+ * withdrawn by this side alone; nothing that wrote under it may keep waiting for the peer to agree.
  */
 internal class AuthenticatedConnection(
     val socket: ControlSocket,
     val generation: Long,
-)
+) {
+    private val retirement = Job()
+
+    /** Whether this lifetime's authority has been withdrawn. Never reverts. */
+    val isRetired: Boolean get() = retirement.isCompleted
+
+    /** Withdraws this lifetime's authority. Idempotent; abandons every [write] still waiting. */
+    fun retire() {
+        retirement.complete()
+    }
+
+    /** Writes [envelope] on this connection under its authority — see [ControlSocket.writeFrameUnless]. */
+    suspend fun write(envelope: Envelope) = socket.writeFrameUnless(envelope, retirement)
+}
+
+/**
+ * The manager's one [AuthenticatedConnection] record, and the latch End Session closes on it (STATUS §4
+ * problem 158, ADR-031 §1).
+ *
+ * The record used to be a plain volatile field written in three places, so an activation finishing on a
+ * read-loop thread at the same instant the user pressed End could install a fresh authenticated record
+ * *after* End had cleared the old one — a session authenticated by a lifetime the user had already ended.
+ * Installing and latching are now one lock's decisions: once [retireAndLatch] has run, [install] refuses —
+ * and retires — every record until [reopen] starts a new listening lifetime. Reads stay lock-free.
+ */
+internal class AuthenticatedSlot {
+    @Volatile
+    var current: AuthenticatedConnection? = null
+        private set
+
+    private var latched = false
+
+    /** Installs [record] unless End Session has latched this lifetime; a refused record is retired at once. */
+    @Synchronized
+    fun install(record: AuthenticatedConnection): Boolean {
+        if (latched) {
+            record.retire()
+            return false
+        }
+        current = record
+        return true
+    }
+
+    /** Discards and retires the installed record, returning it. */
+    @Synchronized
+    fun clear(): AuthenticatedConnection? {
+        val record = current
+        current = null
+        record?.retire()
+        return record
+    }
+
+    /** End Session: discards and retires the record, and refuses every later [install] until [reopen]. */
+    @Synchronized
+    fun retireAndLatch(): AuthenticatedConnection? {
+        latched = true
+        return clear()
+    }
+
+    /** A new listening lifetime may authenticate again. */
+    @Synchronized
+    fun reopen() {
+        latched = false
+    }
+}
 
 /**
  * One inbound frame's permanent authorisation: the connection it was read from, that connection's

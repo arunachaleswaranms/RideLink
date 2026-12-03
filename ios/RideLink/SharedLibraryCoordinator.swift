@@ -221,6 +221,9 @@ public final class SharedLibraryCoordinator {
     private static let negotiationTimeoutNs: UInt64 = 10_000_000_000
     // PROTOCOL §8.1 rules 6 and 12's manifest deadlines are `ManifestSyncDeadlines` (RideLinkCore).
     private static let chunkSizeBytes = TransferBounds.chunkSize
+    /// No session is authenticated: no token was ever minted under this, so none validates against it.
+    /// `nonisolated` because the bulk transport reads it from its own isolation, inside the token check.
+    private nonisolated static let noLiveGeneration = Int64.min
 
     public init(
         controlSessionManager: ControlSessionManager,
@@ -888,7 +891,10 @@ public final class SharedLibraryCoordinator {
         let manager = controlSessionManager
         _ = await bulkTransport.serve(
             transferId: transferId, expectedPeerSpki: peerSpki,
-            currentGeneration: { await manager.currentAuthGeneration },
+            // ADR-031 §1: the *live* generation, so a token stops authorising anything the instant its
+            // session's authority is retired — End Session included, which leaves `currentAuthGeneration`
+            // unchanged. Nil between sessions never matches a minted token.
+            currentGeneration: { manager.liveAuthenticatedGeneration() ?? Self.noLiveGeneration },
             expectedChunkCount: Int64(chunkCount), source: source
         )
         try? handle.close()

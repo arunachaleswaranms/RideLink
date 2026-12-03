@@ -705,11 +705,22 @@ public final class SessionCoordinator {
     /// own object — no counter is invented, because the reference itself already answers "whose?"
     /// exactly (ADR-024 Amendment A3's lesson, at the session layer).
     ///
-    /// The asynchronous half then, in order: cancels and **awaits** every continuation this session
-    /// started; releases the voice controller and detaches its two relay sinks; and shuts the control
-    /// plane down. Only when all three have returned may `.teardownComplete` be emitted, and
-    /// `SessionTeardownOwner` is what makes "only when" mean something — a successor awaits the same
-    /// task.
+    /// **Local termination never waits on the peer** (STATUS §4 problem 158, ADR-031 §1). Three of the
+    /// synchronous steps exist for that alone, and their order is the point: `retireAuthority()` retires the
+    /// session's control authority first — nonisolated, so it needs no hop into the manager — which ends
+    /// every relay write still waiting on the peer, refuses every new one, invalidates bulk tokens (their
+    /// check reads the live generation) and latches the lifetime against a late promotion, activation or
+    /// reconnect; the voice controller's stop is offered **after** that, so its closing `VOICE_STATE` is
+    /// refused rather than written and capture release begins at once on the controller's consumer; and
+    /// every continuation this session started is cancelled.
+    ///
+    /// The asynchronous half then: starts the control plane's shutdown, whose courtesy `BYE` and close run
+    /// bounded and in parallel; detaches the two per-session relay sinks and awaits the voice controller's
+    /// shutdown; retires transfers and synchronised playback through the boundary they already have when an
+    /// authenticated session was ended here (a peer's `BYE` already delivered it); **awaits** every
+    /// continuation this session started; and awaits the control-plane shutdown. Only when all of that has
+    /// returned may `.teardownComplete` be emitted, and `SessionTeardownOwner` is what makes "only when"
+    /// mean something — a successor awaits the same task.
     @discardableResult
     private func retireSession(_ end: SessionEnd) -> Task<Void, Never> {
         let endingVoice = voice
@@ -745,13 +756,35 @@ public final class SessionCoordinator {
         discovery.stopBrowsing()
         discovery.stopAdvertising()
         let manager = controlSessionManager
+        let library = sharedLibrary
+        let playback = syncPlayback
+        // ADR-031 §1, in this order: authority, then the microphone, then everything else this session
+        // launched — none of it waiting on the peer. See this function's doc for why the order matters.
+        let retiredGeneration = endingControlPlane ? manager.retireAuthority() : nil
+        endingVoice?.requestStop()
+        for task in endingWork.values { task.cancel() }
 
         return teardown.retire { [weak self] in
+            // The transport: courtesy `BYE`, bounded, then the close either way — running in parallel with
+            // everything below and awaited before `.teardownComplete`, so it is joined, not orphaned.
+            let controlPlaneShutdown: Task<Void, Never>? = endingControlPlane ? Task { await manager.shutdown() } : nil
+            if endingVoice != nil {
+                await manager.voiceRelay().setSink(nil)
+                await manager.audioStateRelay().setSink(nil)
+            }
+            // Capture release is already applying on the controller's own consumer; this awaits it.
+            await endingVoice?.shutdown()
+            // Transfers (bulk tokens, listener, sockets) and synchronised playback retire through the
+            // boundary they already have — the one a peer's `BYE` reaches them by. Only when this teardown
+            // retired a live session: otherwise its `.linkLost` was delivered when that session ended.
+            if retiredGeneration != nil {
+                await library?.handleLinkLost()
+                await playback?.handleLinkLost()
+            }
             // Ending a lifetime can enqueue an exact-volume restore or a Mode D resume. It belongs
             // to this session just as much as voice shutdown does, so terminal teardown awaits it
             // before a successor may start.
             await endingCoexistence?.awaitLifetimeEnded()
-            for task in endingWork.values { task.cancel() }
             for task in endingWork.values { await task.value }
             // Re-read *after* every continuation of this session is terminal, which is the one point
             // at which re-reading is correct rather than the ADR-025 defect: a retired `attachVoice`
@@ -759,14 +792,15 @@ public final class SessionCoordinator {
             // capture above and its cancellation taking effect, and at this instant nothing can write
             // the field — the session that could is over, and the successor that will cannot have
             // started, because it is awaiting this very task.
-            let controller = endingVoice ?? self?.voice
+            let late = self?.voice
             self?.voice = nil
-            if controller != nil {
+            if let late, late !== endingVoice {
+                late.requestStop()
                 await manager.voiceRelay().setSink(nil)
                 await manager.audioStateRelay().setSink(nil)
+                await late.shutdown()
             }
-            await controller?.shutdown()
-            if endingControlPlane { await manager.shutdown() }
+            await controlPlaneShutdown?.value
             if end.signalsTeardownComplete {
                 // The event name is now literally true: every effect above has returned, and the only
                 // references to any of them were captured synchronously above, so no continuation of

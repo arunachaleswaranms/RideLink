@@ -953,7 +953,10 @@ class SharedLibraryCoordinator(
                         bulkTransport.serve(
                             request.transferId,
                             peerSpki,
-                            { controlSessionManager.currentAuthGeneration },
+                            // ADR-031 §1: the *live* generation, so a token stops authorising anything the
+                            // instant its session's authority is retired — End Session included, which
+                            // leaves `currentAuthGeneration` unchanged. Null between sessions never matches.
+                            { controlSessionManager.liveAuthenticatedGeneration ?: NO_LIVE_GENERATION },
                             chunkCount,
                             source,
                         )
@@ -1009,6 +1012,9 @@ class SharedLibraryCoordinator(
         /** PROTOCOL §8.1 rule 6: 10 s between consecutive frames of an open synchronisation. */
         const val MANIFEST_PAGE_TIMEOUT_MS = ManifestSyncDeadlines.PAGE_TIMEOUT_MS
         const val CHUNK_SIZE_BYTES = 65_536L
+
+        /** No session is authenticated: no token was ever minted under this, so none validates against it. */
+        const val NO_LIVE_GENERATION = Long.MIN_VALUE
     }
 }
 

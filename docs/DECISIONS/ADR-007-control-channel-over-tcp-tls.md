@@ -175,3 +175,15 @@ handshake concurrently under a bound (8 pending, 2 per remote address), with a 5
 whole handshake and a 5 s bound on waiting for an `accept()` caller, and `close()` drains them all.
 Android's outbound dial gets the same whole-handshake deadline. Full decision:
 [ADR-030 §1](ADR-030-unauthenticated-connection-admission.md). No wire change.
+
+## Amendment A5 — 1 December 2026 — keepalive liveness is earned, and judging it never waits on a write (STATUS §4 problem 158)
+
+PROTOCOL §1's keepalive declared a peer lost after 6 s of "silence", and both platforms read silence as
+"no plausible `PONG`" — matched to nothing, so a peer could keep its session alive with unsolicited
+`PONG`s while never reading. Android's keepalive also wrote its `PING` inside the loop that judges
+liveness, so a stalled transport wedged the judgement. Now, by
+[ADR-031 §3](ADR-031-local-termination-never-waits-on-the-peer.md): a `PONG` counts only if its echoed
+`t1_mono_us` matches a `PING` this side sent on this connection within 6 s, once (`PingLedger`, pinned by
+`protocol/vectors/keepalive/`); and one keepalive `PING` is in flight at a time, outside the loop that
+judges. No wire change — the correlation uses the `t1` §6 already asks the responder to echo — and every
+RideLink build already echoes it, so mixed builds interoperate.

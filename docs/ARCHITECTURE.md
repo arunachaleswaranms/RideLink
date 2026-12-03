@@ -230,6 +230,8 @@ Rules that prevent the bugs this shape is designed to avoid:
 
 10. **A relay sink belongs to whoever installed it, and only its installer may remove it.** `voice` and `audioState` are per authenticated session and detached by `SessionCoordinator`; `manifest`, `transfer` and `playback` are installed once per process by coordinators that deliberately outlive a control-session boundary, and are guarded by ADR-023 §3's / ADR-025's per-frame generation rather than by detachment.
 
+11. **Local termination never depends on the peer** ([ADR-031](DECISIONS/ADR-031-local-termination-never-waits-on-the-peer.md), ADR-026 Amendment A1). Rule 9's "awaited" steps are only safe if nothing in them can wait on the remote phone, so the teardown owner's synchronous half begins by **retiring the control plane's local authority** (Android `ControlSessionManager.beginShutdown()`, iOS `retireAuthority()`): the listening lifetime is latched against any late promotion, activation or reconnect; the authenticated record is retired, which abandons every relay write still waiting on the peer and makes the live generation — and therefore bulk-token validation — null; `LinkLost(USER_ENDED)` is announced once for transfers and synchronised playback; and the bounded courtesy `BYE` and socket close are *started*. Only then is the voice controller told to stop, so its closing `VOICE_STATE` is refused rather than written and capture release begins at once. The trusted-peer record is never touched — ending a session is not revoking a peer. The keepalive is held to the same rule: a `PONG` proves liveness only when it answers one of this side's `PING`s on this connection, once, within 6 s (PROTOCOL §6), and judging liveness never waits on a write.
+
 The `(ControlEvent, status) -> SessionEvent` table that encodes rules 6–8 is `SessionGate` on both
 platforms, pinned by [`protocol/vectors/session-gate/`](../protocol/vectors/session-gate/) — the
 complete cross-product, so a platform that disagrees fails a laptop unit test.
@@ -535,6 +537,13 @@ across 50 presses.
 `!transmitting`, and the gate is its single source. There is deliberately no second path to the
 media stack's mute.
 
+**A stop never waits on the network** ([ADR-021 Amendment A10](DECISIONS/ADR-021-intercom-transmission-and-capture-ownership.md#amendment-a10--2-december-2026--stopping-transmission-never-waits-on-the-network),
+STATUS §4 problem 164). The voice consumer performs `VOICE_*` sends itself, so a release or Mute queued behind
+a send the peer is not draining used to leave the track enabled until the keepalive ended the link. Every
+track write is now serialised and silences the track whenever the gate — projected over every intercom input
+already offered, by the same table — is closed, and a stop's producer applies that silence itself without
+waiting for the consumer. Only silence takes that path; opening the gate is still the consumer's.
+
 **Full duplex remains the primary capability.** `gate: none` is the no-gate policy (Modes A and D);
 PTT and VOX are fallbacks layered over the *same* live capture path and the *same* WebRTC session,
 never a different transport and never a downgrade of the media plane's ability to send and receive at
@@ -805,7 +814,9 @@ too, even though its offset is zero by definition: it cannot observe the followe
 its own first accepted window is the best evidence that both bursts completed on a healthy link.
 
 `ClockSync` also produces the **`rtt_p95`** §7.2's scheduling lead needs, from a bounded window fed by
-every `PONG` (keepalive included, not only the burst samples). There is one clock/RTT estimator per
+every **accepted** `PONG` (keepalive included, not only the burst samples) — one answering a `PING` this
+side sent on this connection within 6 s, once ([ADR-031 §3](DECISIONS/ADR-031-local-termination-never-waits-on-the-peer.md));
+a `PONG` answering nothing measures nothing and feeds nothing. There is one clock/RTT estimator per
 session and no second RTT tracker anywhere in the codebase.
 
 ### 7.2 Scheduled start

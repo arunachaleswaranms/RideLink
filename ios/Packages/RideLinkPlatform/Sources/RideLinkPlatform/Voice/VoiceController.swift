@@ -153,6 +153,28 @@ public actor VoiceController: VoiceSignalSink {
     /// a second use of it.
     private let doorbell = ConflatedSignal()
     private var consumerTask: Task<Void, Never>?
+
+    /// STATUS §4 problem 164 (ADR-021 Amendment A10): **a local action that stops transmission never waits on
+    /// the network.** The single consumer performs every `VOICE_*` send itself, so while one send is parked on
+    /// a peer that stopped reading nothing queued behind it runs — and a PTT release or a Mute used to be
+    /// queued behind it, leaving the outbound track enabled until PROTOCOL §1's keepalive ended the link.
+    ///
+    /// Every intercom offer now also rings `trackGate`, whose own task (`silenceIfGateClosed`) never sends
+    /// anything: it projects the gate over every intercom input already offered and, if that closes it on a
+    /// track that may be live, silences the track. Silence is all it ever does — opening the gate stays the
+    /// consumer's, behind the negotiation table. Every write of the track's enabled state, the consumer's
+    /// included (`writeOutboundTrack`), holds the actor-isolated track-write lock across its engine call and
+    /// computes its value at the moment of writing, so a stop is never overwritten by a decision it overtook.
+    /// Mirrors Android's `VoiceController.trackLock`; the capture device is never touched (rule 17).
+    private let trackGate = ConflatedSignal()
+    private var trackGateTask: Task<Void, Never>?
+    /// The outbound track may be enabled right now — an engine start enables it.
+    private var trackMayTransmit = false
+    /// The track was last written with something other than the consumer's own decision; the consumer
+    /// re-asserts its decision after its next intercom input (a release coalesced away by a re-press).
+    private var trackOverridden = false
+    private var trackWriteHeld = false
+    private var trackWriteWaiters: [CheckedContinuation<Void, Never>] = []
     private var diagnosticsPollTask: Task<Void, Never>?
     private var attachmentTask: Task<Void, Never>?
     private var shutdownTask: Task<Void, Never>?
@@ -239,6 +261,13 @@ public actor VoiceController: VoiceSignalSink {
             route.send(snapshot)
         }
         guard !isShuttingDown, !Task.isCancelled else { return }
+        let gate = trackGate
+        trackGateTask = Task { [weak self] in
+            for await _ in gate.stream {
+                guard !Task.isCancelled, let self else { return }
+                await self.silenceIfGateClosed()
+            }
+        }
         consumerTask = Task { [weak self] in
             for await _ in bell.stream {
                 guard !Task.isCancelled, let self else { return }
@@ -282,6 +311,16 @@ public actor VoiceController: VoiceSignalSink {
 
     /// The user pressed End Voice, or the session is entering `ENDING`.
     public func stop() {
+        requestStop()
+    }
+
+    /// `stop()`, callable synchronously from any context — the form session retirement uses (STATUS §4
+    /// problem 158, ADR-031 §1): End Session offers the stop on its own stack, right after retiring the
+    /// session's control authority, so capture release starts on this controller's consumer at once rather
+    /// than after a hop into this actor — and its closing `VOICE_STATE` meets a retired lifetime and is
+    /// refused rather than written. The same bounded mailbox and the same single consumer as `stop()`, which
+    /// is what keeps it one path. Mirrors Android's `VoiceController.stop()`, which was always synchronous.
+    public nonisolated func requestStop() {
         mailbox.offer(.stopRequested, doorbell: doorbell)
     }
 
@@ -290,7 +329,7 @@ public actor VoiceController: VoiceSignalSink {
     /// others being the policy, the PTT button, the capture path and any platform interruption — and
     /// having two paths to `setMicrophoneMuted` is how they would come to disagree (ADR-021 §4).
     public func setMicrophoneMuted(_ muted: Bool) {
-        mailbox.offerIntercom(.userMuted(muted), doorbell: doorbell)
+        mailbox.offerIntercom(.userMuted(muted), doorbell: doorbell, trackGate: trackGate)
     }
 
     /// ARCHITECTURE §6.3's five modes, selected as one policy object. Takes effect immediately and is
@@ -304,7 +343,7 @@ public actor VoiceController: VoiceSignalSink {
     /// `Task` per event — which would only preserve the order the events were *created* in, not the order
     /// they run in (STATUS §2h's lesson, and this phase's brief §39).
     public nonisolated func selectPolicy(_ policy: IntercomPolicy) {
-        mailbox.offerIntercom(.policySelected(policy), doorbell: doorbell)
+        mailbox.offerIntercom(.policySelected(policy), doorbell: doorbell, trackGate: trackGate)
     }
 
     /// The PTT control's current position — `true` on press, `false` on release, on touch-cancel, and
@@ -315,7 +354,7 @@ public actor VoiceController: VoiceSignalSink {
     /// `voice_session_id`. `VoiceControllerIntercomTests` counts the capture operations across 50 presses
     /// and asserts they are zero; TEST_PLAN A-10 is the same assertion against real hardware.
     public nonisolated func setPushToTalkHeld(_ held: Bool) {
-        mailbox.offerIntercom(.pttHeld(held), doorbell: doorbell)
+        mailbox.offerIntercom(.pttHeld(held), doorbell: doorbell, trackGate: trackGate)
     }
 
     /// The app left the foreground while a PTT press may still have been outstanding.
@@ -325,7 +364,7 @@ public actor VoiceController: VoiceSignalSink {
     /// Nothing about capture changes: the ride segment continues, and on Android ARCHITECTURE §6.4 gives
     /// no second chance to reopen a microphone once the screen is locked.
     public nonisolated func onAppBackgrounded() {
-        mailbox.offerIntercom(.pttHeld(false), doorbell: doorbell)
+        mailbox.offerIntercom(.pttHeld(false), doorbell: doorbell, trackGate: trackGate)
     }
 
     /// The control plane was lost. Media goes; capture stays open for the ride segment
@@ -389,9 +428,11 @@ public actor VoiceController: VoiceSignalSink {
         isShuttingDown = true
         mailbox.close()
         doorbell.finish()
+        trackGate.finish()
         routeChannel?.finish()
         attachmentTask?.cancel()
         consumerTask?.cancel()
+        trackGateTask?.cancel()
         diagnosticsPollTask?.cancel()
         routeConsumerTask?.cancel()
         let task = Task { await self.finishShutdown() }
@@ -404,6 +445,8 @@ public actor VoiceController: VoiceSignalSink {
         attachmentTask = nil
         await consumerTask?.value
         consumerTask = nil
+        await trackGateTask?.value
+        trackGateTask = nil
         await diagnosticsPollTask?.value
         diagnosticsPollTask = nil
         await routeConsumerTask?.value
@@ -459,8 +502,13 @@ public actor VoiceController: VoiceSignalSink {
     ///
     /// The resulting effects are turned into ordinary `VoiceInput`s — `.muteRequested` and
     /// `.modeSelected` — rather than reaching the engine directly, so every effect on the media plane
-    /// still goes through `VoiceNegotiation`'s generation guard and through the one bounded queue. There
-    /// is deliberately no second path to `engine.setMicrophoneMuted`.
+    /// still goes through `VoiceNegotiation`'s generation guard and through the one bounded queue. Every
+    /// write of the track itself goes through `writeOutboundTrack` or, for a stop and only a stop,
+    /// `silenceIfGateClosed` — both under the track-write lock, and neither able to open a gate the table has
+    /// not opened (STATUS §4 problem 164).
+    ///
+    /// Called by `drainMailbox` straight after `pollIntercom()`, with no suspension between the poll and the
+    /// reduction below — which is what keeps `projectedTransmission()` exact.
     private func applyIntercom(_ input: IntercomInput) async {
         guard !isShuttingDown else { return }
         let outcome = IntercomTransmission.reduce(state: transmission, input: input)
@@ -499,7 +547,69 @@ public actor VoiceController: VoiceSignalSink {
         // wire. Applying in place is what makes the first `VOICE_STATE` after a policy change carry that
         // policy.
         await apply(.muteRequested(muted: outcome.state.micMutedForWire))
+        // STATUS §4 problem 164: the gate task may have silenced the track behind this consumer's back, and the
+        // mailbox may then have coalesced that stop away under a fresh press — which leaves the table's
+        // `micMuted` unchanged and so produces no `.setMicrophoneMuted` above. Re-assert the decision.
+        if trackOverridden { await writeOutboundTrack(decisionMuted: transmission.micMutedForWire) }
         publishDiagnostics()
+    }
+
+    // MARK: - the outbound track (STATUS §4 problem 164)
+
+    /// The gate as it will stand once the consumer has drained the intercom mailbox: `transmission` with every
+    /// held input reduced over it in the consumer's own order. Exact, because `drainMailbox` polls and
+    /// `applyIntercom` reduces with no suspension between them, and this runs on the same actor.
+    private func projectedTransmission() -> TransmissionState {
+        mailbox.pendingIntercom().reduce(transmission) { gate, input in
+            IntercomTransmission.reduce(state: gate, input: input).state
+        }
+    }
+
+    private func gateClosedNow() -> Bool { projectedTransmission().micMutedForWire }
+
+    private func lockTrackWrites() async {
+        guard trackWriteHeld else {
+            trackWriteHeld = true
+            return
+        }
+        await withCheckedContinuation { trackWriteWaiters.append($0) }
+    }
+
+    private func unlockTrackWrites() {
+        if trackWriteWaiters.isEmpty {
+            trackWriteHeld = false
+        } else {
+            trackWriteWaiters.removeFirst().resume()
+        }
+    }
+
+    /// `trackGate`'s task: silences a possibly-live outbound track whose gate the projection has closed. Never
+    /// enables it, and never sends anything, so a parked network write cannot hold it.
+    private func silenceIfGateClosed() async {
+        await lockTrackWrites()
+        if trackMayTransmit, gateClosedNow() {
+            trackMayTransmit = false
+            trackOverridden = true
+            await engine.setMicrophoneMuted(true)
+        }
+        unlockTrackWrites()
+    }
+
+    /// The only write of the outbound track's enabled state the consumer makes. `decisionMuted` is the
+    /// consumer's own decision; silence wins if the projected gate is already closed — and is re-proved after
+    /// the engine call, because a stop offered during it must not be left behind an enable.
+    private func writeOutboundTrack(decisionMuted: Bool) async {
+        await lockTrackWrites()
+        var muted = decisionMuted || gateClosedNow()
+        if !muted { trackMayTransmit = true }
+        await engine.setMicrophoneMuted(muted)
+        if !muted, gateClosedNow() {
+            await engine.setMicrophoneMuted(true)
+            muted = true
+        }
+        trackMayTransmit = !muted
+        trackOverridden = muted != decisionMuted
+        unlockTrackWrites()
     }
 
     // MARK: - the driver
@@ -669,17 +779,21 @@ public actor VoiceController: VoiceSignalSink {
         case .drainQueuedCandidates:
             await drainCandidates()
         case .setMicrophoneMuted(let muted):
-            await engine.setMicrophoneMuted(muted)
+            await writeOutboundTrack(decisionMuted: muted)
         case .stopMediaTransport:
             await stopMediaTransport()
         case .releaseLocalAudio:
             // Order: media factory and capture device first, then the platform audio session.
             // Releasing the session while WebRTC still holds the audio unit leaves the route in a
-            // state neither side owns.
+            // state neither side owns. No gate write may follow the track's disposal (problem 164).
+            await lockTrackWrites()
+            trackMayTransmit = false
+            trackOverridden = false
+            unlockTrackWrites()
             await engine.release()
             await audioSession.close()
             // And the gate closes with it, so a later reopen cannot resume a stale press.
-            mailbox.offerIntercom(.captureOpen(false), doorbell: doorbell)
+            mailbox.offerIntercom(.captureOpen(false), doorbell: doorbell, trackGate: trackGate)
         case .recordDroppedSignal(let reason):
             dropCounts[reason, default: 0] += 1
         case .surfacePeerVoiceRequest:
@@ -705,7 +819,7 @@ public actor VoiceController: VoiceSignalSink {
         }
         // The gate needs to know whether there is a capture path before it can ever transmit
         // (ARCHITECTURE §6.4): a PTT press must never be what opens one.
-        mailbox.offerIntercom(.captureOpen(await audioSession.isOpen()), doorbell: doorbell)
+        mailbox.offerIntercom(.captureOpen(await audioSession.isOpen()), doorbell: doorbell, trackGate: trackGate)
         publishRoute(await audioSession.route())
     }
 
@@ -723,6 +837,10 @@ public actor VoiceController: VoiceSignalSink {
     ) async {
         guard !isShuttingDown else { return }
         if startedGeneration != voiceSessionId {
+            // `start` enables the track it builds, so from here a stop must silence it (problem 164).
+            await lockTrackWrites()
+            trackMayTransmit = true
+            unlockTrackWrites()
             if case .failure = await engine.start(
                 config: VoiceEngineConfig(
                     voiceSessionId: voiceSessionId,
@@ -740,7 +858,7 @@ public actor VoiceController: VoiceSignalSink {
             // Pushing the gate's current value here — on every engine start, including a reconnect
             // rebuild — is what makes the track's state a consequence of the policy rather than of a
             // constructor default. Idempotent: the engine just sets a boolean.
-            await engine.setMicrophoneMuted(transmission.micMutedForWire)
+            await writeOutboundTrack(decisionMuted: transmission.micMutedForWire)
             if diagnosticsPollTask == nil { startDiagnosticsPolling() }
         }
         guard !isShuttingDown else { return }
@@ -845,7 +963,7 @@ public actor VoiceController: VoiceSignalSink {
         // An interruption is a *route* fact (ADR-016), and it is one of the two overrides that can only
         // ever stop transmission. Routed through the gate rather than acted on here, so there is one
         // place that decides whether audio leaves.
-        mailbox.offerIntercom(.interrupted(snapshot.interrupted), doorbell: doorbell)
+        mailbox.offerIntercom(.interrupted(snapshot.interrupted), doorbell: doorbell, trackGate: trackGate)
     }
 
     private func publishDiagnostics() {
@@ -923,12 +1041,21 @@ private final class VoiceInputMailboxBox: @unchecked Sendable {
 
     /// Offers an intercom command and rings `doorbell`. Never suspends and never blocks its caller:
     /// there is no capacity check to fail, because there is nothing to overflow.
-    func offerIntercom(_ input: IntercomInput, doorbell: ConflatedSignal) {
+    func offerIntercom(_ input: IntercomInput, doorbell: ConflatedSignal, trackGate: ConflatedSignal) {
         lock.lock()
         guard accepting else { lock.unlock(); return }
         intercom.offer(input)
         lock.unlock()
+        // STATUS §4 problem 164: the stop path first — it never waits on the network — then the consumer.
+        trackGate.signal()
         doorbell.signal()
+    }
+
+    /// Every held intercom input, in the order `pollIntercom` would return them; removes nothing.
+    func pendingIntercom() -> [IntercomInput] {
+        lock.lock()
+        defer { lock.unlock() }
+        return intercom.pending
     }
 
     func pollIntercom() -> IntercomInput? {

@@ -1230,3 +1230,60 @@ moves on the release itself, not on a caller window. Inspected; no code changed.
 - `VoiceControllerStopAwaitTest` (`:network`): the elapsed window is reported once, the same release
   is awaited with no second `close()`, and a cancelled waiter does not leak.
 - Physical retest: TEST_PLAN, problem 129. **Pending.**
+
+## Amendment A10 — 2 December 2026 — stopping transmission never waits on the network
+
+Found by the Phase 5B.1 security acceptance review (STATUS §4 problem 164), reproduced on both platforms
+over real TLS 1.3 against unmodified sources before anything changed.
+
+**The defect.** Rule 17's gate was right about *what* it touches (the outbound track, never capture) and
+wrong about *when*. Each platform's `VoiceController` has one consumer, and that consumer performs every
+`VOICE_*` send itself and awaits it. A PTT press is `SetMicrophoneMuted(false)` followed by `SendVoiceState`;
+when the peer has stopped reading the control connection, that send parks. The release — or a Mute, or
+backgrounding — was queued behind it, so `setMicrophoneMuted(true)` did not run until the send returned, which
+in practice meant until PROTOCOL §1's keepalive ended the link. Measured from the release, with the stall
+established beforehand: the outbound track stayed **enabled** for 3.7–3.9 s (Android) and 4.6–4.9 s (iOS), and
+stopped only because the session was lost; the full window from the stall is the keepalive's 6–8 s / 7–11 s.
+The media plane is UDP and does not share the control connection's stall, so an enabled track there is
+microphone audio leaving this phone after the user let go. ADR-031 had fixed the same shape for End Session
+and recorded this one as a residual; it is a privacy defect, not a residual.
+
+**The rule.** *A local action that stops microphone transmission takes effect without the peer's cooperation
+and without any network write.* Remote notification (`VOICE_STATE`, `AUDIO_STATE`) stays best effort, as it
+always was.
+
+**The mechanism**, mirrored:
+
+1. Every write of the outbound track's enabled state is serialised (Android `OutboundTrackGate`, extracted for
+   detekt's function ceiling; iOS an actor-isolated write lock inside `VoiceController`) and computes its value
+   **at the moment of writing**: the writer's decision, unless the gate *projected over every intercom input
+   already offered* is closed — then silence. The projection is `IntercomTransmission.reduce` folded over the
+   applied gate state and `IntercomCommandMailbox.pending` (new, read-only, in poll order, mirrored and
+   unit-tested), so it is exactly the state the consumer will reach. No decision moved out of the table, and
+   nothing branches on a mode id.
+2. Every intercom offer also runs the stop path, which never sends anything: if the projection is closed and the
+   track may be live, it silences the track — on the producer's own stack on Android (synchronous, measured
+   < 1 ms, the track silent before the call returns), on a dedicated gate task on iOS (≤ 2 ms; the controller
+   actor is free while its consumer awaits a send). **It only ever silences.** Opening the gate stays the
+   consumer's, behind `VoiceNegotiation`, so a press behaves exactly as before.
+3. The consumer re-proves the projection after its own enable and re-asserts its decision after an intercom
+   input whenever a stop overrode it — the case where the mailbox coalesced a release away under a fresh press
+   and the table's `micMuted` never changed. Without that, the second press would be lost.
+4. An engine start marks the track as possibly live (the engines enable the track they build); a capture
+   release marks it dead before the engine disposes it, so no stop can write a disposed track.
+
+**Unchanged:** the capture device and audio session (still opened once per ride segment — no reopen per PTT
+edge), the wire, every vector, `VoiceNegotiation`, the intercom table, continuous modes (a PTT "release" from
+backgrounding under Mode A/D projects to *transmitting* and silences nothing), routing and coexistence.
+
+**Still delayed behind a stalled write, by design:** the peer's `VOICE_STATE`/`AUDIO_STATE` notification and
+this phone's own published diagnostics (`pttHeld`/`userMuted`/`transmitting`, which the consumer publishes).
+Both err toward showing *more* transmission than is happening. Whether the peer stops *hearing* this phone is
+not measured — no automated test has a real media path between two phones.
+
+**Regressions:** `TransmissionStopUnderStalledWriteTest[s]` (real TLS, stalled peer: PTT release, Mute with
+PTT held, Mute under Mode A with backgrounding not cutting it, and a late catch-up that must not re-enable),
+`VoiceControllerTransmissionStopTest[s]` (deterministic: a release offered *during* the press's own enable; a
+release coalesced away by a re-press), `IntercomCommandMailboxTest[s]` (`pending` is the drain order). The
+stalled-socket stop cases and both deterministic cases were red against the unmodified sources on both
+platforms; a mutant without the re-assertion turns the coalesced-press case red on both.
