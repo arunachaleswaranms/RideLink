@@ -119,6 +119,21 @@ final class PairingSessionIntegrationTests: XCTestCase {
             XCTAssertEqual(a.trustStore.all().count, 1, "the losing candidate must not have written a pin of its own")
             XCTAssertEqual(b.trustStore.all().count, 1)
 
+            // The stored name comes only from PAIR_REQUEST (PROTOCOL §4.5), sanitised where it enters.
+            // HELLO carries none since SEC-008 (ADR-012 Amendment A9) — and before that it was sent and
+            // never read — so this pins that removing it took nothing a user can see. Only the
+            // *initiator* of the surviving connection sends PAIR_REQUEST, so the acceptor stores the
+            // initiator's name and the initiator, told no name, stores the acceptor's peer_id
+            // (PairingExchange's fallback; pre-existing, unchanged, STATUS problem 165). A random
+            // conn_tiebreak decides which phone initiates, so both outcomes are named exactly.
+            let aStoredForB = a.trustStore.byPeerId(b.peer.peerId)?.displayName
+            let bStoredForA = b.trustStore.byPeerId(a.peer.peerId)?.displayName
+            XCTAssertTrue(
+                (bStoredForA == "A" && aStoredForB == b.peer.peerId.value)
+                    || (aStoredForB == "B" && bStoredForA == a.peer.peerId.value),
+                "exactly the acceptor learns a name, from PAIR_REQUEST: "
+                    + "A stored '\(aStoredForB ?? "nil")', B stored '\(bStoredForA ?? "nil")'")
+
             // PROTOCOL §4.5.1: the code was bound to one exporter, so pairing succeeding must
             // continue on that same connection rather than dial a fresh one.
             XCTAssertEqual(dials(), [1, 1], "pairing must not open a second TLS connection")
@@ -210,8 +225,8 @@ final class PairingSessionIntegrationTests: XCTestCase {
 
     func testForgettingATrustedPeerMakesTheNextConnectionAskForACodeAgain() async throws {
         let (a, b) = try TestSessions.pairedPeers("0123456789abcdef", "fedcba9876543210")
-        try a.trustedPeers.forget(b.peerId)
-        try b.trustedPeers.forget(a.peerId)
+        a.trustedPeers.forget(b.peerId)
+        b.trustedPeers.forget(a.peerId)
         try await withPhones(a, b) { sessionA, sessionB, _ in
             try await sessionA.awaitPairingPrompt()
             try await sessionB.awaitPairingPrompt()

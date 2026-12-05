@@ -9,12 +9,17 @@ import XCTest
 ///
 /// The Kotlin mirror is `com.ridelink.network.transfer.BulkTransportManagerTest`.
 final class TransferManagerTests: XCTestCase {
-    private func manager(_ identity: DeviceIdentity) -> TransferManager {
+    private func manager(_ identity: DeviceIdentity, acceptDeadlineMs: Int64 = 30_000) -> TransferManager {
         TransferManager(
             channel: TestTlsSupport.channel(identity),
-            monotonicNowUs: { Int64(DispatchTime.now().uptimeNanoseconds / 1000) }
+            monotonicNowUs: { Int64(DispatchTime.now().uptimeNanoseconds / 1000) },
+            acceptDeadlineMs: acceptDeadlineMs
         )
     }
+
+    /// SEC-005 (ADR-030 §5): `serve` no longer ends on the first refused connection — it waits for
+    /// the authorised one until its deadline, which these tests shorten.
+    private static let shortAcceptDeadlineMs: Int64 = 1_500
 
     private actor ArrayChunkSource: ChunkSource {
         private var pieces: [[UInt8]]
@@ -79,7 +84,7 @@ final class TransferManagerTests: XCTestCase {
         let alice = try TestTlsSupport.freshIdentity()
         let bob = try TestTlsSupport.freshIdentity()
         let mallory = try TestTlsSupport.freshIdentity() // a third identity, never the expected peer
-        let server = manager(mallory)
+        let server = manager(mallory, acceptDeadlineMs: Self.shortAcceptDeadlineMs)
         let client = manager(bob)
 
         let port = try await server.ensureListening()
@@ -100,7 +105,10 @@ final class TransferManagerTests: XCTestCase {
     func testServerRejectsAConnectionWhoseTokenDoesNotMatch() async throws {
         let alice = try TestTlsSupport.freshIdentity()
         let bob = try TestTlsSupport.freshIdentity()
-        let server = manager(alice)
+        // The wrong token is refused and the connection closed at once, as before — but the transfer
+        // stays open for the authorised connection until its (shortened) deadline, and only then
+        // reports the refusal.
+        let server = manager(alice, acceptDeadlineMs: Self.shortAcceptDeadlineMs)
         let client = manager(bob)
 
         let port = try await server.ensureListening()
@@ -649,7 +657,7 @@ final class TransferManagerTests: XCTestCase {
     /// token bytes exactly like a real provider would, without validating them — this harness is
     /// testing the *requester*'s (`fetch`) framing validation, not the provider's authorization.
     private static func writeRawFrames(_ listener: ControlListener, _ frames: [(UInt32, [UInt8])]) async throws {
-        let socket = try await listener.accept()
+        let socket = try await listener.accept(timeoutMs: 10_000) // bounded: Phase 4A N3
         var tokenBytes: [UInt8] = []
         while tokenBytes.count < 32 {
             guard let chunk = await socket.readRawBytes(maxLength: 32 - tokenBytes.count) else { break }

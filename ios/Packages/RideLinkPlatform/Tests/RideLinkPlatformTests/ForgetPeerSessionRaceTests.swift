@@ -103,9 +103,9 @@ final class ForgetPeerSessionRaceTests: XCTestCase {
         XCTAssertEqual(phoneA.session.gateEventNames, ["PeerTrusted", "Connected"], "a silent connect on the pin")
 
         // `forgetPeer`'s actor-hop half, scheduled only now.
-        let wrote = try await phoneA.manager.forgetTrustedPeer(b.peerId, admittedBy: stale)
+        let wrote = await phoneA.manager.forgetTrustedPeer(b.peerId, admittedBy: stale)
 
-        XCTAssertFalse(wrote, "a forget admitted before this session began cannot act inside it")
+        XCTAssertNil(wrote, "a forget admitted before this session began cannot act inside it")
         XCTAssertEqual(a.trustedPeers.byPeerId(b.peerId)?.identitySpkiSha256, b.identity.identitySpkiSha256)
         XCTAssertEqual(phoneA.session.status, .connected, "a refused forget ends nothing")
         XCTAssertNotNil(phoneA.manager.liveAuthenticatedGeneration())
@@ -123,8 +123,8 @@ final class ForgetPeerSessionRaceTests: XCTestCase {
         defer { Task { await phoneA.manager.shutdown(); await sessionB.manager.shutdown() } }
 
         let admission = try XCTUnwrap(phoneA.admitForget())
-        let wrote = try await phoneA.manager.forgetTrustedPeer(b.peerId, admittedBy: admission)
-        XCTAssertTrue(wrote)
+        let wrote = await phoneA.manager.forgetTrustedPeer(b.peerId, admittedBy: admission)
+        XCTAssertEqual(wrote, .forgotten)
         XCTAssertTrue(phoneA.tap(.start))
         let port = try await phoneA.manager.startListening(local: a.local)
         try await dial(sessionB, port: port)
@@ -158,8 +158,11 @@ final class ForgetPeerSessionRaceTests: XCTestCase {
         let port = try await phoneA.manager.startListening(local: a.local)
         try await dial(firstB, port: port)
 
+        // B dialled A, so A's refusal is of a connection that *reached* it: since the security integration it is
+        // ADR-012 Amendment A3's unsolicited refusal, `pin_mismatch` its own alert class and never a transition
+        // (this test predates A3 and waited for `.handshakeRefused`, which is now B's own dial's event only).
         try await phoneA.session.awaitEvent {
-            if case .handshakeRefused(let code) = $0 { return code == errorCodePinMismatch }
+            if case .unsolicitedHandshakeRefused(let code) = $0 { return code == errorCodePinMismatch }
             return false
         }
         try await Task.sleep(nanoseconds: FsmSession.settleNs)
@@ -179,8 +182,8 @@ final class ForgetPeerSessionRaceTests: XCTestCase {
         XCTAssertEqual(phoneA.session.status, .idle)
         XCTAssertNil(UiPresentation.forgetPeerUnavailableHint(.idle), "Forget is enabled in .idle")
         let admission = try XCTUnwrap(phoneA.admitForget())
-        let wrote = try await phoneA.manager.forgetTrustedPeer(b.peerId, admittedBy: admission)
-        XCTAssertTrue(wrote)
+        let wrote = await phoneA.manager.forgetTrustedPeer(b.peerId, admittedBy: admission)
+        XCTAssertEqual(wrote, .forgotten)
         XCTAssertNil(a.trustedPeers.byPeerId(b.peerId))
 
         // Find other phone, on both: a first meeting with the new key, and two humans confirm it.

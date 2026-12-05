@@ -23,7 +23,7 @@ final class FramingTests: XCTestCase {
 
     func testFrameAtExactlyTheCapRoundTrips() async throws {
         let listener = try await plaintext.bind()
-        async let acceptedFuture = listener.accept()
+        async let acceptedFuture = listener.accept(timeoutMs: 10_000) // bounded: Phase 4A N3
         let client = try await plaintext.connect(host: "127.0.0.1", port: listener.localPort)
         let server = try await acceptedFuture
 
@@ -49,7 +49,7 @@ final class FramingTests: XCTestCase {
 
     func testDeclaredLengthOverTheCapIsRejectedWithoutReadingOrHanging() async throws {
         let listener = try await plaintext.bind()
-        async let acceptedFuture = listener.accept()
+        async let acceptedFuture = listener.accept(timeoutMs: 10_000) // bounded: Phase 4A N3
         let rawClient = try makeRawLoopbackConnection(port: listener.localPort)
         let server = try await acceptedFuture
 

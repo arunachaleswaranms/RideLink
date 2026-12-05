@@ -103,8 +103,19 @@ final class MalformedPingPongTests: XCTestCase {
             }
 
             let before = await sut.diagnostics.rttMs
-            let t1 = self.clock()()
-            let validPong: JSONObject = ["t1_mono_us": .number(Double(t1)), "t2_mono_us": .number(Double(t1 + 1000)), "t3_mono_us": .number(Double(t1 + 2000))]
+            // STATUS §4 problem 158 (ADR-031 §3): a valid PONG is one that *answers a PING the SUT sent*.
+            // This used to send a PONG answering nothing and expect it to count — the defect a peer used to
+            // keep a session alive without reading. Answer the SUT's own PING instead.
+            var ping: Envelope?
+            while ping == nil {
+                guard case .frame(let envelope, _) = await fake.readFrame() else {
+                    XCTFail("the connection closed before the SUT sent a PING")
+                    return
+                }
+                if envelope.type == "PING" { ping = envelope }
+            }
+            let t1 = try XCTUnwrap(ping?.payload["t1_mono_us"]?.int64Value)
+            let validPong: JSONObject = ["t1_mono_us": .number(Double(t1)), "t2_mono_us": .number(5000), "t3_mono_us": .number(5000)]
             try await fake.writeFrame(self.envelope(type: "PONG", sessionId: sessionId, payload: validPong, seqCounter: fakeSeq))
 
             let deadline = Date().addingTimeInterval(5)

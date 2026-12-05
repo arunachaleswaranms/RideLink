@@ -66,6 +66,48 @@ private final class SingleResumeContinuation<T: Sendable>: @unchecked Sendable {
     }
 }
 
+/// Resumes a `Bool` continuation exactly once, whichever of several racing sources gets there first — and
+/// remembers a result that arrived before the continuation was installed.
+private final class SingleResumeOutcome: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Bool, Never>?
+    private var early: Bool?
+    private var done = false
+
+    func install(_ continuation: CheckedContinuation<Bool, Never>) {
+        lock.lock()
+        if done {
+            lock.unlock()
+            return
+        }
+        if let early {
+            done = true
+            lock.unlock()
+            continuation.resume(returning: early)
+            return
+        }
+        self.continuation = continuation
+        lock.unlock()
+    }
+
+    func resume(_ value: Bool) {
+        lock.lock()
+        guard !done else {
+            lock.unlock()
+            return
+        }
+        guard let continuation else {
+            if early == nil { early = value }
+            lock.unlock()
+            return
+        }
+        done = true
+        self.continuation = nil
+        lock.unlock()
+        continuation.resume(returning: value)
+    }
+}
+
 /// One control-plane connection, framed per the rules above and protected by whatever transport
 /// the `ControlChannel` that produced it established — TLS 1.3 in production.
 ///
@@ -80,6 +122,11 @@ public final class ControlConnection: @unchecked Sendable {
     private let queue: DispatchQueue
     private let securityLock = NSLock()
     private var attachedSecurity: (any ChannelSecurity)?
+    /// Writes this connection started on its own behalf and may no longer be awaited by anyone
+    /// (STATUS §4 problem 158, ADR-031 §2). Joined by `awaitWritesSettled`, which `close` makes bounded.
+    private let ownedWritesLock = NSLock()
+    private var ownedWrites: [UInt64: Task<Bool, Never>] = [:]
+    private var nextOwnedWrite: UInt64 = 0
 
     /// Non-nil on every production connection. Nil only on the test-only plaintext fixture.
     /// Populated by the `ControlChannel` once the transport handshake has completed, which is the
@@ -103,11 +150,22 @@ public final class ControlConnection: @unchecked Sendable {
             .securityProtocolMetadata
     }
 
-    private init(connection: NWConnection, isInitiator: Bool, queue: DispatchQueue) {
+    private init(connection: NWConnection, isInitiator: Bool, queue: DispatchQueue, start: Bool = true) {
         self.connection = connection
         self.isInitiator = isInitiator
         self.queue = queue
-        connection.start(queue: queue)
+        if start { connection.start(queue: queue) }
+    }
+
+    /// For this package's tests only (`@testable import`): a connection object that is never started
+    /// — nothing is dialled — so a pure table such as `DuplicateConnectionArbiter` can be exercised
+    /// with real `ControlConnection` identities in either direction.
+    static func unstartedForTesting(isInitiator: Bool) -> ControlConnection {
+        ControlConnection(
+            connection: NWConnection(host: "127.0.0.1", port: 9, using: .tcp),
+            isInitiator: isInitiator,
+            queue: DispatchQueue(label: "com.ridelink.platform.control.unstarted"),
+            start: false)
     }
 
     /// `connectTimeoutMs` mirrors Android's `ControlSocket.connect(host, port, connectTimeoutMs =
@@ -215,6 +273,112 @@ public final class ControlConnection: @unchecked Sendable {
         try await send(payload)
     }
 
+    /// Phase 4A N2 (ADR-012 Amendment A6): a **courtesy** last frame — a `BYE` — then this connection is
+    /// closed, whether or not the peer ever reads it. Returns within `deadlineMs`, **whether or not the
+    /// calling task is cancelled**: a revocation's own `.linkLost(.bye)` starts the teardown that cancels
+    /// it, and a `BYE` cut short there would leave even a peer that is reading with a bare close (it would
+    /// then reconnect instead of ending). The deadline, not cancellation, bounds it; the caller awaits it,
+    /// so teardown joins it. A reading peer can still miss it when other sends are queued ahead of it.
+    /// Mirrors Android's `ControlSocket.writeFinalFrameAndClose`.
+    ///
+    /// A send is complete only when `Network.framework` reports the content processed, which a peer that
+    /// has stopped reading can postpone indefinitely; nothing about the awaiting task can end it. What
+    /// does is cancelling the connection, which completes its pending sends with an error. So the write
+    /// and the deadline race in one group, the connection closes as soon as either finishes, and the
+    /// group then joins the write, which the close has just ended. The group runs in its own task because
+    /// an unstructured task does not inherit the caller's cancellation; awaiting its value still waits for
+    /// it. `false` means the frame was not written in time (or at all), and nothing a caller does may
+    /// depend on it.
+    @discardableResult
+    public func writeFinalFrameAndClose(_ envelope: Envelope, deadlineMs: Int64) async -> Bool {
+        await Task { await self.raceFinalFrame(envelope, deadlineMs: deadlineMs) }.value
+    }
+
+    private func raceFinalFrame(_ envelope: Envelope, deadlineMs: Int64) async -> Bool {
+        await withTaskGroup(of: Bool?.self) { group -> Bool in
+            group.addTask { (try? await self.writeFrame(envelope)) != nil }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(max(0, deadlineMs)) * 1_000_000)
+                return nil // the deadline (or a cancellation), never a write result
+            }
+            let first = await group.next() ?? nil
+            close()
+            group.cancelAll()
+            return first ?? false
+        }
+    }
+
+    /// STATUS §4 problem 158 (ADR-031 §2): `writeFrame`, unless `retirement` fires first — **the caller's wait
+    /// ends then, whatever the peer is doing.** `retirement` is a control lifetime's signal
+    /// (`AuthenticatedConnection.retirement`), so once local authority over a connection is withdrawn nothing
+    /// that wrote on its behalf is still waiting on that connection's peer.
+    ///
+    /// A send completes only when `Network.framework` reports the content processed, which a peer that stops
+    /// reading can postpone indefinitely, and nothing about the awaiting task can end it — so a voice
+    /// controller whose closing `VOICE_STATE` had not drained could not finish stopping, and a session task
+    /// parked in a relay send could not be joined. Here the send runs as one of this connection's owned writes
+    /// (`startOwnedWrite`), and the caller waits on whichever of it, `retirement` and its own cancellation comes
+    /// first. An abandoned send is not lost track of: `close` ends it and `awaitWritesSettled` joins it.
+    /// Mirrors Android's `ControlSocket.writeFrameUnless`.
+    func writeFrame(_ envelope: Envelope, unless retirement: LifetimeRetirement) async throws {
+        guard !retirement.isRetired else { throw ControlTransportError.writeFailed(Self.abandoned) }
+        let write = startOwnedWrite(envelope)
+        let box = SingleResumeOutcome()
+        let written: Bool = await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                box.install(continuation)
+                let token = retirement.onRetire { box.resume(false) }
+                Task {
+                    let ok = await write.value
+                    retirement.cancel(token)
+                    box.resume(ok)
+                }
+            }
+        } onCancel: {
+            box.resume(false)
+        }
+        guard written else { throw ControlTransportError.writeFailed(Self.abandoned) }
+    }
+
+    /// Starts `envelope`'s write as one of this connection's owned writes and returns it; it ends when the
+    /// write does or when `close` fails it. Used by `writeFrame(_:unless:)` and by the keepalive, whose `PING`
+    /// write is never awaited by the loop that issues it.
+    @discardableResult
+    func startOwnedWrite(_ envelope: Envelope) -> Task<Bool, Never> {
+        ownedWritesLock.lock()
+        nextOwnedWrite += 1
+        let id = nextOwnedWrite
+        let task = Task { [weak self] () -> Bool in
+            guard let self else { return false }
+            let ok = (try? await self.writeFrame(envelope)) != nil
+            self.forgetOwnedWrite(id)
+            return ok
+        }
+        ownedWrites[id] = task
+        ownedWritesLock.unlock()
+        return task
+    }
+
+    private func forgetOwnedWrite(_ id: UInt64) {
+        ownedWritesLock.lock()
+        ownedWrites.removeValue(forKey: id)
+        ownedWritesLock.unlock()
+    }
+
+    /// Joins every owned write still running. Bounded only after `close`: that is what ends a send the peer
+    /// never drained.
+    func awaitWritesSettled() async {
+        for write in snapshotOwnedWrites() { _ = await write.value }
+    }
+
+    private func snapshotOwnedWrites() -> [Task<Bool, Never>] {
+        ownedWritesLock.lock()
+        defer { ownedWritesLock.unlock() }
+        return Array(ownedWrites.values)
+    }
+
+    private static let abandoned = "control lifetime retired: write abandoned"
+
     private func send(_ data: Data) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             connection.send(
@@ -302,38 +466,99 @@ public final class ControlConnection: @unchecked Sendable {
 
 /// Binds an OS-selected dynamic TCP port (PROTOCOL §1) and accepts inbound `ControlConnection`s.
 /// See the type-level doc comment on `ControlConnection` for why `@unchecked Sendable` is correct
-/// here: every access is confined to `queue`.
+/// here: every access to mutable state is confined to `queue`.
+///
+/// **Every inbound connection is handshaken concurrently, under a bound and a deadline**
+/// (SEC-004, ADR-030 §1). The listener used to keep every arriving connection in an unbounded array
+/// that `close()` never cancelled, and to start each one's TLS handshake only when `accept()` reached
+/// it, one at a time — so one host that opened sockets and said nothing held the real peer behind
+/// a 5 s handshake timeout per connection. Now each connection is started the moment it arrives:
+///
+/// - **admission** — at most `ConnectionAdmission.maxPendingHandshakes` connections are between
+///   arrival and an `accept()` caller at once, and at most
+///   `ConnectionAdmission.maxPendingHandshakesPerAddress` from one remote address
+///   (`HandshakeAdmission`); anything beyond is cancelled at once, never queued;
+/// - **a deadline on the whole handshake** — `onAccepted` (for TLS, `awaitReady` plus attaching
+///   `ChannelSecurity`) is bounded by `handshakeDeadlineMs`, after which the connection is cancelled;
+/// - **a bounded handoff** — a handshaken connection that no `accept()` caller takes within
+///   `handoffDeadlineMs` is cancelled (the bulk listener can be bound with nobody yet serving it);
+/// - **`close()` drains everything** — every connection still handshaking or waiting for a taker,
+///   every parked `accept()`, and the `NWListener` itself.
+///
+/// A failed handshake is that connection's failure, never the listener's (STATUS §4 problem 110), so
+/// `accept()` only ever throws when the listener is closed (or its own timeout passes).
 public final class ControlListener: @unchecked Sendable {
     private let listener: NWListener
     private let queue: DispatchQueue
-    private var pendingConnections: [NWConnection] = []
+    private let handshakeDeadlineMs: Int64
+    private let handoffDeadlineMs: Int64
+    /// Queue-confined, like everything below.
+    private var admission: HandshakeAdmission
+    private struct Pending {
+        /// This connection's lifecycle id on this listener — see `handshaking`.
+        let id: UInt64
+        let connection: ControlConnection
+        let address: String
+    }
+
+    /// Connections still in `onAccepted`, keyed by a lifecycle id this listener assigns once and never
+    /// reuses (Phase 4A N1, ADR-030 Amendment A3). The handshake deadline and the handshake's own
+    /// completion each carry that id, so whichever runs second finds its entry gone and does nothing.
+    ///
+    /// **Never key this by `ObjectIdentifier(connection)`.** Swift guarantees an `ObjectIdentifier` is
+    /// unique only for its object's lifetime, and the allocator hands a freed connection's address to
+    /// the next one: a connection that failed fast left a deadline behind that cancelled whichever later
+    /// connection was allocated at the same address, mid-handshake (measured: 12/12 deterministic
+    /// rounds, 5/20 real-TLS handshakes with a stranger churning failed connections).
+    private var handshaking: [UInt64: Pending] = [:]
+    /// The next lifecycle id. Queue-confined; at one connection per nanosecond it would take five
+    /// centuries to wrap.
+    private var nextConnectionId: UInt64 = 0
+    /// Handshaken connections waiting for an `accept()` caller, oldest first.
+    private var ready: [Pending] = []
     /// ADR-023 Amendment A4 Finding W: waiters carry an id so a *bounded* accept can resume its
-    /// own waiter on timeout without disturbing anyone else's. Every mutation of this array happens
-    /// on `queue`, the same serial queue `enqueue`/`close` already use, so the timeout handler and
-    /// an arriving connection can never both resume the same waiter.
+    /// own waiter on timeout without disturbing anyone else's.
     private var waitingContinuations: [(id: UInt64, continuation: CheckedContinuation<ControlConnection, Error>)] = []
     private var nextWaiterId: UInt64 = 0
     private var isCancelled = false
     private let onAccepted: @Sendable (ControlConnection) async throws -> Void
+
+    /// Connections cancelled on arrival because their address, or the listener, was at its bound.
+    public private(set) var refusedByAdmission = 0
+    /// Connections whose handshake failed or ran past `handshakeDeadlineMs`.
+    public private(set) var failedHandshakes = 0
+    /// Handshaken connections nobody accepted within `handoffDeadlineMs`.
+    public private(set) var unclaimed = 0
 
     public private(set) var localPort: UInt16 = 0
 
     private init(
         listener: NWListener,
         queue: DispatchQueue,
+        handshakeDeadlineMs: Int64,
+        handoffDeadlineMs: Int64,
+        maxPending: Int,
+        maxPendingPerAddress: Int,
         onAccepted: @escaping @Sendable (ControlConnection) async throws -> Void
     ) {
         self.listener = listener
         self.queue = queue
+        self.handshakeDeadlineMs = handshakeDeadlineMs
+        self.handoffDeadlineMs = handoffDeadlineMs
+        self.admission = HandshakeAdmission(maxPending: maxPending, maxPerAddress: maxPendingPerAddress)
         self.onAccepted = onAccepted
     }
 
-    /// - Parameter onAccepted: run on each accepted connection before `accept()` returns it. This
-    ///   is where a TLS channel waits for the handshake and attaches `ChannelSecurity`, so that
-    ///   neither this type nor `ControlSessionManager` has to know a transport exists. A throw
-    ///   closes the connection and fails that `accept()` only.
+    /// - Parameter onAccepted: run on each accepted connection, concurrently and under
+    ///   `handshakeDeadlineMs`, before `accept()` can return it. This is where a TLS channel waits
+    ///   for the handshake and attaches `ChannelSecurity`, so that neither this type nor
+    ///   `ControlSessionManager` has to know a transport exists. A throw cancels that connection only.
     public static func bind(
         parameters: NWParameters,
+        handshakeDeadlineMs: Int64 = ConnectionAdmission.tlsHandshakeDeadlineMs,
+        handoffDeadlineMs: Int64 = ConnectionAdmission.handoffDeadlineMs,
+        maxPending: Int = ConnectionAdmission.maxPendingHandshakes,
+        maxPendingPerAddress: Int = ConnectionAdmission.maxPendingHandshakesPerAddress,
         onAccepted: @escaping @Sendable (ControlConnection) async throws -> Void = { _ in }
     ) async throws -> ControlListener {
         let queue = DispatchQueue(label: "com.ridelink.platform.control.listener")
@@ -341,7 +566,10 @@ public final class ControlListener: @unchecked Sendable {
             tcpOptions.noDelay = true
         }
         let nwListener = try NWListener(using: parameters) // port 0: OS-selected dynamic port
-        let control = ControlListener(listener: nwListener, queue: queue, onAccepted: onAccepted)
+        let control = ControlListener(
+            listener: nwListener, queue: queue, handshakeDeadlineMs: handshakeDeadlineMs,
+            handoffDeadlineMs: handoffDeadlineMs, maxPending: maxPending,
+            maxPendingPerAddress: maxPendingPerAddress, onAccepted: onAccepted)
 
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             let box = SingleResumeContinuation(continuation)
@@ -356,7 +584,12 @@ public final class ControlListener: @unchecked Sendable {
                 }
             }
             nwListener.newConnectionHandler = { [weak control] newConnection in
-                control?.enqueue(newConnection)
+                // Already on `queue`: the listener was started on it.
+                guard let control else {
+                    newConnection.cancel()
+                    return
+                }
+                control.admit(newConnection)
             }
             nwListener.start(queue: queue)
         }
@@ -368,15 +601,112 @@ public final class ControlListener: @unchecked Sendable {
     /// *same* listener rather than binding a second, unused TCP port (this session's brief §4B).
     public var underlyingListener: NWListener { listener }
 
-    private func enqueue(_ nwConnection: NWConnection) {
-        queue.async { [weak self] in
-            guard let self else { return }
-            if let waiter = self.waitingContinuations.first {
-                self.waitingContinuations.removeFirst()
-                waiter.continuation.resume(returning: ControlConnection.fromAccepted(nwConnection, queue: self.queue))
-            } else {
-                self.pendingConnections.append(nwConnection)
+    /// For tests: how many connections are between arrival and an `accept()` caller right now.
+    var pendingCountForTesting: Int {
+        queue.sync { handshaking.count + ready.count }
+    }
+
+    /// For tests: `failedHandshakes`, read on `queue` where it is written.
+    var failedHandshakesForTesting: Int {
+        queue.sync { failedHandshakes }
+    }
+
+    /// For tests (STATUS §4 problem 176): how one connection's handshake stage ended, by lifecycle id — so a
+    /// regression can tell a stale deadline from the connection's own, from completion and from a failure.
+    enum HandshakeEndForTesting: Equatable, Sendable {
+        /// `onAccepted` returned inside the deadline.
+        case completed(UInt64)
+        /// `onAccepted` threw inside the deadline: the connection's own handshake or transport failure.
+        case failed(UInt64)
+        /// The deadline armed for `armedFor` fired and ended connection `ended` — `nil` when nothing was left.
+        case deadline(armedFor: UInt64, ended: UInt64?)
+        /// `onAccepted` finished after its connection had already been ended.
+        case late(UInt64)
+    }
+
+    /// Off unless a test turns it on: a production listener records nothing. Queue-confined.
+    private var handshakeEnds: [HandshakeEndForTesting]?
+
+    /// For tests: start recording `handshakeEndsForTesting`, before the first connection arrives.
+    func recordHandshakeEndsForTesting() {
+        queue.sync { handshakeEnds = [] }
+    }
+
+    /// For tests: every handshake stage that has ended since `recordHandshakeEndsForTesting()`, in order.
+    var handshakeEndsForTesting: [HandshakeEndForTesting] {
+        queue.sync { handshakeEnds ?? [] }
+    }
+
+    private static func address(of connection: NWConnection) -> String {
+        if case .hostPort(let host, _) = connection.endpoint { return "\(host)" }
+        return "unknown"
+    }
+
+    /// On `queue`.
+    private func admit(_ nwConnection: NWConnection) {
+        let address = Self.address(of: nwConnection)
+        guard !isCancelled, admission.tryAdmit(address) else {
+            refusedByAdmission += 1
+            nwConnection.cancel()
+            return
+        }
+        let connection = ControlConnection.fromAccepted(nwConnection, queue: queue) // starts the handshake
+        let id = nextConnectionId
+        nextConnectionId += 1
+        handshaking[id] = Pending(id: id, connection: connection, address: address)
+        // The deadline on the whole handshake, whatever `onAccepted` does internally. It names this
+        // connection's id, never an identity a later connection could inherit.
+        queue.asyncAfter(deadline: .now() + .milliseconds(Int(handshakeDeadlineMs))) { [weak self] in
+            self?.finishHandshake(id, succeeded: false, byDeadline: true)
+        }
+        let onAccepted = self.onAccepted
+        Task { [weak self] in
+            let succeeded: Bool
+            do {
+                try await onAccepted(connection)
+                succeeded = true
+            } catch {
+                succeeded = false
             }
+            guard let listener = self else {
+                connection.close() // the listener is gone; nobody will ever accept this
+                return
+            }
+            listener.queue.async { listener.finishHandshake(id, succeeded: succeeded) }
+        }
+    }
+
+    /// On `queue`. Whichever of the handshake and its deadline finishes first decides; the other is
+    /// a no-op because the entry is gone — and, the id never being reused, it stays gone.
+    private func finishHandshake(_ id: UInt64, succeeded: Bool, byDeadline: Bool = false) {
+        guard let pending = handshaking.removeValue(forKey: id) else {
+            handshakeEnds?.append(byDeadline ? .deadline(armedFor: id, ended: nil) : .late(id))
+            return
+        }
+        handshakeEnds?.append(
+            byDeadline ? .deadline(armedFor: id, ended: pending.id) : succeeded ? .completed(pending.id) : .failed(pending.id))
+        guard succeeded, !isCancelled else {
+            failedHandshakes += 1
+            pending.connection.close()
+            admission.release(pending.address)
+            return
+        }
+        if !waitingContinuations.isEmpty {
+            let waiter = waitingContinuations.removeFirst()
+            admission.release(pending.address)
+            waiter.continuation.resume(returning: pending.connection)
+            return
+        }
+        ready.append(pending)
+        // By id, like the handshake deadline: the closure then holds no reference to the connection, so
+        // one already taken by `accept()` and closed is not kept alive for the rest of the handoff window.
+        let id = pending.id
+        queue.asyncAfter(deadline: .now() + .milliseconds(Int(handoffDeadlineMs))) { [weak self] in
+            guard let self, let index = self.ready.firstIndex(where: { $0.id == id }) else { return }
+            let expired = self.ready.remove(at: index)
+            self.unclaimed += 1
+            expired.connection.close()
+            self.admission.release(expired.address)
         }
     }
 
@@ -384,7 +714,8 @@ public final class ControlListener: @unchecked Sendable {
         try await accept(timeoutMs: nil)
     }
 
-    /// [accept], but bounded: throws if no peer connects within `timeoutMs`. `nil` waits forever.
+    /// [accept], but bounded: throws if no peer's handshake completes within `timeoutMs`. `nil`
+    /// waits forever.
     ///
     /// ADR-023 Amendment A4 Finding W — the *bulk* plane needs this and the control plane must not
     /// have it. A control listener legitimately waits indefinitely for its peer to appear; a bulk
@@ -393,17 +724,6 @@ public final class ControlListener: @unchecked Sendable {
     /// continuing to wait only holds the one-active-transfer gate against every other transfer in
     /// both directions. Mirrors Android's `ControlListener.acceptWithin`.
     public func accept(timeoutMs: Int?) async throws -> ControlConnection {
-        let connection = try await acceptRaw(timeoutMs: timeoutMs)
-        do {
-            try await onAccepted(connection)
-        } catch {
-            connection.close()
-            throw ControlCandidateRejected(reason: "\(error)")
-        }
-        return connection
-    }
-
-    private func acceptRaw(timeoutMs: Int?) async throws -> ControlConnection {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<ControlConnection, Error>) in
             queue.async { [weak self] in
                 guard let self else {
@@ -414,9 +734,10 @@ public final class ControlListener: @unchecked Sendable {
                     continuation.resume(throwing: ControlTransportError.connectFailed("listener closed"))
                     return
                 }
-                if !self.pendingConnections.isEmpty {
-                    let nwConnection = self.pendingConnections.removeFirst()
-                    continuation.resume(returning: ControlConnection.fromAccepted(nwConnection, queue: self.queue))
+                if !self.ready.isEmpty {
+                    let next = self.ready.removeFirst()
+                    self.admission.release(next.address)
+                    continuation.resume(returning: next.connection)
                     return
                 }
                 let id = self.nextWaiterId
@@ -442,6 +763,14 @@ public final class ControlListener: @unchecked Sendable {
                 waiter.resume(throwing: ControlTransportError.connectFailed("listener closed"))
             }
             self.waitingContinuations.removeAll()
+            // Every connection this listener still holds — mid-handshake or awaiting a taker — is
+            // cancelled with it (SEC-004). Before ADR-030 these lingered after `close()`.
+            for pending in Array(self.handshaking.values) + self.ready {
+                pending.connection.close()
+                self.admission.release(pending.address)
+            }
+            self.handshaking.removeAll()
+            self.ready.removeAll()
         }
         listener.cancel()
     }

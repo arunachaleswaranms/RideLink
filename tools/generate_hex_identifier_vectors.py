@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Generate protocol/vectors/hex-identifiers/hex_identifier_vectors.json.
+
+SEC-011 — every hexadecimal identifier RideLink validates is **ASCII** lowercase hex: exactly the
+sixteen characters `0123456789abcdef`, one byte each. Not the Unicode `Hex_Digit` property, which
+also admits the fullwidth forms U+FF10–U+FF19, U+FF21–U+FF26 and U+FF41–U+FF46; Swift's
+`Character.isHexDigit` is that property, so before SEC-011 iOS accepted `"０１２…"` as a `peer_id`
+that Android refused.
+
+Every row is `(kind, value) -> valid`. The kinds are the identifiers each platform exposes a
+validating constructor for; the two validators private to a codec (`bulk_token`, `MANIFEST_END`'s
+`digest`) are pinned by rows in `transfer-messages/` and `manifest-messages/` instead.
+
+This is an independent third transcription of PROTOCOL's formats — an explicit character set, no
+regex and no platform code. Edit this generator, never the JSON.
+
+Run:  python3 tools/generate_hex_identifier_vectors.py
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+ASCII_LOWER_HEX = frozenset("0123456789abcdef")
+
+# kind -> (prefix, hex group lengths, separator). PROTOCOL §3 (peer_id, conn_tiebreak), §4.3
+# (identity_spki_sha256), §7.4 (voice_session_id), §4.4 / ADR-021 A7 (revision_epoch), ADR-005
+# (content_hash, quick_id) and ADR-022 (local_entry_id, a lowercase UUID).
+KINDS: dict[str, tuple[str, list[int], str]] = {
+    "peer_id": ("", [16], ""),
+    "conn_tiebreak": ("", [32], ""),
+    "voice_session_id": ("", [32], ""),
+    "revision_epoch": ("", [32], ""),
+    "identity_spki_sha256": ("sha256:", [64], ""),
+    "content_hash": ("sha256:", [64], ""),
+    "quick_id": ("sha256:", [64], ""),
+    "local_entry_id": ("", [8, 4, 4, 4, 12], "-"),
+}
+
+# One substitution per Unicode class a permissive check could let through.
+NON_ASCII_SUBSTITUTES = {
+    "fullwidth-digit": "１",  # ＦＵＬＬＷＩＤＴＨ DIGIT ONE — Hex_Digit
+    "fullwidth-lowercase": "ａ",  # FULLWIDTH LATIN SMALL LETTER A — Hex_Digit, and lowercase
+    "fullwidth-uppercase": "Ａ",  # FULLWIDTH LATIN CAPITAL LETTER A — Hex_Digit
+    "arabic-indic-digit": "١",  # ARABIC-INDIC DIGIT ONE — a decimal digit, not Hex_Digit
+    "combining-mark": "á",  # `a` + COMBINING ACUTE ACCENT: one grapheme, two scalars
+}
+
+
+def is_valid(kind: str, value: str) -> bool:
+    """The rule, stated directly: prefix, then groups of ASCII lowercase hex of the exact lengths."""
+    prefix, lengths, separator = KINDS[kind]
+    if not value.startswith(prefix):
+        return False
+    body = value[len(prefix):]
+    groups = body.split(separator) if separator else [body]
+    if len(groups) != len(lengths):
+        return False
+    return all(len(g) == n and all(c in ASCII_LOWER_HEX for c in g) for g, n in zip(groups, lengths))
+
+
+def build(kind: str, fill: str) -> str:
+    prefix, lengths, separator = KINDS[kind]
+    return prefix + separator.join((fill * n)[:n] for n in lengths)
+
+
+def replace_last_hex(value: str, substitute: str) -> str:
+    """Replace the final hex character, keeping the separator layout intact."""
+    return value[:-1] + substitute
+
+
+def to_fullwidth(text: str) -> str:
+    """ASCII `0-9a-f` -> U+FF10–U+FF19 / U+FF41–U+FF46; everything else (a separator) unchanged."""
+    return "".join(chr(ord(c) + 0xFEE0) if c in ASCII_LOWER_HEX else c for c in text)
+
+
+def rows_for(kind: str) -> list[dict]:
+    prefix = KINDS[kind][0]
+    canonical = build(kind, "0123456789abcdef")
+    body = canonical[len(prefix):]
+    rows = [
+        (f"{kind}-canonical-accepted", canonical),
+        (f"{kind}-all-zero-accepted", build(kind, "0")),
+        (f"{kind}-all-f-accepted", build(kind, "f")),
+        # PROTOCOL: uppercase is rejected, not normalised — one canonical form.
+        (f"{kind}-uppercase-rejected", prefix + body.upper()),
+        (f"{kind}-one-short-rejected", canonical[:-1]),
+        (f"{kind}-one-long-rejected", canonical + "0"),
+        (f"{kind}-whole-value-fullwidth-rejected", prefix + to_fullwidth(body)),
+    ]
+    for label, substitute in NON_ASCII_SUBSTITUTES.items():
+        rows.append((f"{kind}-{label}-rejected", replace_last_hex(canonical, substitute)))
+
+    out = []
+    for name, value in rows:
+        valid = is_valid(kind, value)
+        expected_valid = name.endswith("-accepted")
+        assert valid == expected_valid, (name, value)
+        out.append({"name": name, "kind": kind, "value": value, "valid": valid})
+    return out
+
+
+def main() -> None:
+    rows = [row for kind in KINDS for row in rows_for(kind)]
+    # Self-check the property the set exists for: no accepted row contains a non-ASCII character.
+    assert all(r["value"].isascii() for r in rows if r["valid"])
+    assert any(not r["value"].isascii() for r in rows)
+    payload = {
+        "_comment": (
+            "SEC-011: hexadecimal identifiers are ASCII lowercase hex only (`0-9a-f`), never the "
+            "Unicode Hex_Digit property. Generated by tools/generate_hex_identifier_vectors.py — "
+            "edit the generator, not this file. Both platforms run every row through that kind's "
+            "validating constructor and must agree on `valid`."
+        ),
+        "_test_values_only": "Every identifier here is fabricated.",
+        "kinds": {k: {"prefix": p, "groups": g, "separator": s} for k, (p, g, s) in KINDS.items()},
+        "rows": rows,
+    }
+    out = Path(__file__).resolve().parent.parent / "protocol" / "vectors" / "hex-identifiers"
+    out.mkdir(parents=True, exist_ok=True)
+    target = out / "hex_identifier_vectors.json"
+    target.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"wrote {target} ({len(rows)} rows)")
+
+
+if __name__ == "__main__":
+    main()

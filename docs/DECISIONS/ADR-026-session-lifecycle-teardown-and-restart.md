@@ -231,3 +231,35 @@ session.
 **A session generation counter in the coordinator.** Rejected: the captured references already answer
 the question exactly, and a second source of truth about "whose session is this?" is what ADR-024
 Amendment A7 and ADR-025 are both about.
+
+## Amendment A1 — 1 December 2026 — retirement starts with authority, and nothing in it waits on the peer (STATUS §4 problem 158)
+
+§3's order assumed every awaited step was local. It was not: capture release waited on the voice
+controller's single consumer, which could be parked in a `VOICE_STATE` write a peer that stopped
+reading would never drain; `VoiceController.shutdown()` waited on the same consumer with no bound; and
+the runtime join could wait on a session coroutine parked in a relay write. The only thing that could
+end those writes was the socket close inside `ControlSessionManager.shutdown()` — step 3, which was
+therefore never reached. End Session never reached `IDLE`, with the microphone open and the session
+still authenticated (reproduced end to end through Android's real `SessionCoordinator`; Phase 5A
+probes B1/B2).
+
+§3 now reads, with [ADR-031](ADR-031-local-termination-never-waits-on-the-peer.md) holding the reasons:
+
+**Synchronously**, after the existing captures and in this order: (a) the control plane's local
+authority is retired — Android `ControlSessionManager.beginShutdown()`, iOS `retireAuthority()` — which
+latches the listening lifetime, retires the authenticated record (abandoning every relay write still
+waiting on the peer), announces `LinkLost(USER_ENDED)` once for transfers and playback, and *starts*
+the bounded courtesy `BYE` and close; (b) the voice controller's stop is offered (iOS:
+`requestStop()`), so its closing `VOICE_STATE` is refused rather than written and capture release
+begins at once; (c) the session runtime / work is cancelled.
+
+**Then, awaited:** 1. capture release, and the foreground service stopped only on proof (unchanged);
+2. every continuation joined (with authority retired, none can still be waiting on the peer); 3.
+`ControlSessionManager.shutdown()`, which now joins the courtesy `BYE`/close begun in (a) and the
+writes it abandoned; 4. `TeardownComplete`. On iOS the control-plane shutdown runs in a task the
+teardown awaits before step 4, and the transfer and playback boundary is called from the teardown when
+— and only when — (a) retired a live session.
+
+The invariant in §1 is unchanged; what changed is that it is now reachable against a peer that does not
+cooperate. Measured: Android `IDLE` ~1.02 s after End against a non-reading peer (the `BYE` deadline),
+never before. No wire change; no vector moved for this amendment.

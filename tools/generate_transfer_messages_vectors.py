@@ -62,6 +62,15 @@ def content_hash_field_rows() -> list[dict]:
     )
     rows.append(
         row(
+            "request-content-hash-fullwidth-rejected",
+            "TRANSFER_REQUEST",
+            # SEC-011: one fullwidth `ｆ` (U+FF46) among 63 ASCII hex characters.
+            {"content_hash": "sha256:" + "1f" * 31 + "1ｆ", "transfer_id": VALID_TRANSFER_ID},
+            rejected="MALFORMED_CONTENT_HASH",
+        )
+    )
+    rows.append(
+        row(
             "request-content-hash-truncated",
             "TRANSFER_REQUEST",
             {"content_hash": "sha256:" + "1f" * 20, "transfer_id": VALID_TRANSFER_ID},
@@ -179,6 +188,9 @@ def offer_rows() -> list[dict]:
     }))
     rows.append(row("offer-bulk-token-wrong-length-rejected", "TRANSFER_OFFER", payload(bulk_token="a1" * 10), rejected="MALFORMED_BULK_TOKEN"))
     rows.append(row("offer-bulk-token-uppercase-rejected", "TRANSFER_OFFER", payload(bulk_token=("A1" * 32)), rejected="MALFORMED_BULK_TOKEN"))
+    # SEC-011: the format is ASCII `[0-9a-f]`, not the Unicode Hex_Digit property. Fullwidth `ａ`
+    # (U+FF41) and `１` (U+FF11) are hex digits to Swift's `Character.isHexDigit` and lowercase.
+    rows.append(row("offer-bulk-token-fullwidth-rejected", "TRANSFER_OFFER", payload(bulk_token=("ａ１" * 32)), rejected="MALFORMED_BULK_TOKEN"))
     rows.append(row("offer-missing-bulk-token", "TRANSFER_OFFER", {k: v for k, v in payload().items() if k != "bulk_token"}, rejected="MISSING_FIELD"))
     return rows
 

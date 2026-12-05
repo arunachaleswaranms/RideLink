@@ -136,6 +136,14 @@ the same connection is stalled. Three rules, each needed:
    other ending is unchanged and still graceful: a duplicate-connection loser still gets `BYE`, then
    `close_notify`, then FIN (PROTOCOL §4.2), and a `BYE` or user end still closes normally.
 
+   *Integration note (3 December 2026, `security/integration-main`): on Android, rule 3's "every other
+   ending is unchanged and still graceful" no longer holds. The security remediation, developed in parallel,
+   made `ControlSocket.close()` itself shut the TCP send direction down first, on every ending, so that
+   revocation and End Session never wait on a peer that stopped reading (ADR-012 Amendment A6, ADR-031).
+   Android therefore sends no `close_notify` on any ending, and `abort()` is now equivalent to `close()`; it
+   is kept as the network-loss entry point this amendment names. iOS is unchanged and still closes
+   gracefully. Rules 1 and 2 stand, merged with Amendment A5 as that amendment's integration note says.*
+
 **Why.** A peer that goes silent mid-write — a `MANIFEST_PAGE` of up to 256 KiB when the Wi-Fi
 drops — leaves one write blocked in the kernel. Measured on a real Conscrypt TLS 1.3 socket
 (STATUS §4 problem 137, `BlockingWriteSemanticsTest`):
@@ -164,3 +172,39 @@ framing is length-prefixed, so no partial frame can be taken for a whole one.
 of the write's completion, so its keepalive is not exposed to this class (STATUS §4 problem 137).
 The regressions are `WriteStallLivenessTest` (one case per rule, each failing with its rule reverted)
 and `PingWaitersTest`.
+
+## Amendment A4 — 29 November 2026 — the whole TLS handshake has a deadline, and handshakes are admitted under a bound
+
+SEC-004 (STATUS §4 problem 144). The TCP+TLS decision is unchanged. What changes is how a listener
+admits the TLS handshakes in front of it: Android ran each one inside `accept()`, serially, bounded
+only by a 5 s timeout per read, so a host trickling one byte at a time held the listener forever;
+iOS started them serially and kept an unbounded, never-cancelled backlog. Both listeners now
+handshake concurrently under a bound (8 pending, 2 per remote address), with a 5 s deadline on the
+whole handshake and a 5 s bound on waiting for an `accept()` caller, and `close()` drains them all.
+Android's outbound dial gets the same whole-handshake deadline. Full decision:
+[ADR-030 §1](ADR-030-unauthenticated-connection-admission.md). No wire change.
+
+## Amendment A5 — 1 December 2026 — keepalive liveness is earned, and judging it never waits on a write (STATUS §4 problem 158)
+
+PROTOCOL §1's keepalive declared a peer lost after 6 s of "silence", and both platforms read silence as
+"no plausible `PONG`" — matched to nothing, so a peer could keep its session alive with unsolicited
+`PONG`s while never reading. Android's keepalive also wrote its `PING` inside the loop that judges
+liveness, so a stalled transport wedged the judgement. Now, by
+[ADR-031 §3](ADR-031-local-termination-never-waits-on-the-peer.md): a `PONG` counts only if its echoed
+`t1_mono_us` matches a `PING` this side sent on this connection within 6 s, once (`PingLedger`, pinned by
+`protocol/vectors/keepalive/`); and one keepalive `PING` is in flight at a time, outside the loop that
+judges. No wire change — the correlation uses the `t1` §6 already asks the responder to echo — and every
+RideLink build already echoes it, so mixed builds interoperate.
+
+*Integration note (3 December 2026, `security/integration-main`): this amendment and Amendment A3 were written
+in parallel, and both hold on the integrated tree. Android's `ControlKeepalive` keeps this amendment's
+`PingLedger` correlation and its single `PING` in flight, and takes Amendment A3's whole-round-trip timeout
+from `PingWaiters`: the `PING` is issued and its waiter registered in one step under the ledger's lock
+(`PingWaiters.register`), then the write and the wait run under one timeout (`awaitRegistered`), so a `PONG`
+that arrives before the wait begins is not lost. A `PONG` whose write fails no longer retires its connection
+on either platform (STATUS §4 problem 171, narrowing problem 123): answering a `PING` that arrives just before a
+peer's `BYE` and close fails, and retiring the connection there pre-empted the buffered `BYE`, so a deliberate
+end became a reconnect. The failure is caught and counted (`pongWriteFailures`), the read loop decides with
+the reason it actually reads, and a connection whose writes fail while its reads stay silent is ended by this
+amendment's keepalive verdict, which a failed write cannot hold off (≤ 8 s). Found on iOS first; the Android
+half was reproduced deterministically and fixed in the integration acceptance review (5 December 2026).*

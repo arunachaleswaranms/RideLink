@@ -2,6 +2,8 @@ package com.ridelink.data.trustedpeers
 
 import com.ridelink.core.model.PeerId
 import com.ridelink.core.model.SpkiHash
+import com.ridelink.core.security.DisplayNamePolicy
+import com.ridelink.core.security.ForgetOutcome
 import com.ridelink.core.security.PinReplacementRefusedException
 import com.ridelink.core.security.TrustedPeer
 import com.ridelink.core.security.TrustedPeerStore
@@ -27,6 +29,14 @@ import java.io.IOException
  *
  * Writes are atomic (temp file + rename), because a half-written trust store on a phone that lost
  * power mid-ride would present as `pin_mismatch` — a security warning for a filesystem event.
+ *
+ * **Two maps, deliberately (SEC-007).** [cache] is the trust in effect for this process and
+ * [persisted] is what the file holds. They differ only after a [forget] whose write failed: the peer
+ * is already untrusted here, the file still names it, and the next [forget] — or any other successful
+ * write, which writes [cache] — removes it from the file too.
+ *
+ * Display names are re-sanitised on the way in and out (SEC-009): a record written before that rule
+ * existed, or edited by hand, is shown and stored by the same rule as a fresh one.
  */
 class FileTrustedPeerStore(
     private val file: File,
@@ -35,6 +45,9 @@ class FileTrustedPeerStore(
 
     @Volatile
     private var cache: Map<String, TrustedPeer>? = null
+
+    /** What the file holds, as far as this process knows. Guarded by [lock]. */
+    private var persisted: Map<String, TrustedPeer> = emptyMap()
 
     override fun byPeerId(peerId: PeerId): TrustedPeer? = synchronized(lock) { load()[peerId.value] }
 
@@ -57,12 +70,44 @@ class FileTrustedPeerStore(
         }
     }
 
-    override fun forget(peerId: PeerId) {
+    override fun touch(
+        peerId: PeerId,
+        identitySpkiSha256: SpkiHash,
+        lastSeenAtEpochSeconds: Long,
+    ): Boolean =
         synchronized(lock) {
             val peers = load().toMutableMap()
-            if (peers.remove(peerId.value) != null) persist(peers)
+            val existing = peers[peerId.value]?.takeIf { it.identitySpkiSha256 == identitySpkiSha256 } ?: return false
+            peers[peerId.value] = existing.copy(lastSeenAtEpochSeconds = lastSeenAtEpochSeconds)
+            cache = peers
+            // A timestamp that did not reach the file changes nothing about trust; the next write carries it.
+            runCatching { persist(peers) }
+            true
         }
-    }
+
+    override fun forget(peerId: PeerId): ForgetOutcome =
+        synchronized(lock) {
+            val peers = load().toMutableMap()
+            val wasTrusted = peers.remove(peerId.value) != null
+            // SEC-007: revoked for this process first, unconditionally — before anything can fail.
+            cache = peers
+            val onDisk = peerId.value in persisted
+            when {
+                !wasTrusted && !onDisk -> ForgetOutcome.NOT_STORED
+                !onDisk -> ForgetOutcome.FORGOTTEN
+                else ->
+                    try {
+                        persist(peers)
+                        ForgetOutcome.FORGOTTEN
+                    } catch (
+                        @Suppress("SwallowedException") failed: IOException,
+                    ) {
+                        // Reported, not thrown: the caller must tell the user the removal did not
+                        // stick, and a retry is another forget(). The exception adds nothing to that.
+                        ForgetOutcome.NOT_PERSISTED
+                    }
+            }
+        }
 
     private fun load(): Map<String, TrustedPeer> {
         cache?.let { return it }
@@ -81,6 +126,7 @@ class FileTrustedPeerStore(
                 }.getOrDefault(emptyMap())
             }
         cache = loaded
+        persisted = loaded
         return loaded
     }
 
@@ -92,6 +138,7 @@ class FileTrustedPeerStore(
             throw IOException("could not replace the trusted-peer store")
         }
         cache = peers
+        persisted = peers
     }
 
     /**
@@ -112,7 +159,7 @@ class FileTrustedPeerStore(
         fun toDomainOrNull(): TrustedPeer? {
             val id = peerId.takeIf { PEER_ID_FORMAT.matches(it) }?.let(::PeerId) ?: return null
             val spki = SpkiHash.parse(identitySpkiSha256) ?: return null
-            return TrustedPeer(id, spki, displayName, pairedAtEpochSeconds, lastSeenAtEpochSeconds)
+            return TrustedPeer(id, spki, DisplayNamePolicy.sanitize(displayName), pairedAtEpochSeconds, lastSeenAtEpochSeconds)
         }
 
         companion object {
@@ -122,7 +169,7 @@ class FileTrustedPeerStore(
                 StoredPeer(
                     peerId = peer.peerId.value,
                     identitySpkiSha256 = peer.identitySpkiSha256.value,
-                    displayName = peer.displayName,
+                    displayName = DisplayNamePolicy.sanitize(peer.displayName),
                     pairedAtEpochSeconds = peer.pairedAtEpochSeconds,
                     lastSeenAtEpochSeconds = peer.lastSeenAtEpochSeconds,
                 )

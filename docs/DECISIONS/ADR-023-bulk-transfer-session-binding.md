@@ -530,3 +530,57 @@ regression — recorded as `docs/STATUS.md` §4 problem 48 rather than closed by
 target here.
 
 **No wire change**; every `protocol/vectors/` generator re-runs byte-identically.
+
+## Amendment A7 — 29 November 2026 — a refused bulk connection ends that connection, not the transfer
+
+SEC-005 (STATUS §4 problem 145). `serve` accepted exactly one connection, so any host that reached
+the bulk port first — with bytes that are not TLS, a certificate that is not the peer's, or (from the
+peer itself) a stale connection with the wrong token — ended a legitimate transfer. `serve` now keeps
+accepting until the authorised connection arrives, the 30 s token deadline of §2 passes, a cancel or
+close ends it, or the token can no longer authorise anything (`BulkTokenTable.isAuthorizable`), and a
+connection that passed SPKI must present its token within 5 s. §4's two independent checks (SPKI
+before token), single use, generation scope and every integrity check are unchanged. Full decision:
+[ADR-030 §5](ADR-030-unauthenticated-connection-admission.md). No wire change.
+
+## Amendment A8 — 29 November 2026 — nothing reaches disk that this phone did not agree to receive (SEC-012)
+
+ADR-023 authenticates *who* may send bytes and *which* request they answer. It did not bound *how many*.
+A trusted peer's `TRANSFER_OFFER` was believed: its `size_bytes` was never compared with the manifest
+entry the user chose, so a 4 MB track could be offered as 2 GiB; free space was never checked; and
+`chunk_count` let the last chunk carry up to 64 KiB − 1 more than `size_bytes`, caught only after the
+bytes were on disk. Two storage-failure paths were unsafe as well: iOS swallowed a failed `.part` write
+and kept reading the rest of the file, and Android let a failure to open the `.part` escape `runDownload`,
+leaving the download `TRANSFERRING` and the one-at-a-time queue wedged (STATUS §4 problem 151).
+
+**Decision** (PROTOCOL §8.2 "Admission and byte budget").
+
+1. **Admission before the `.part` opens** — pure, mirrored `TransferAdmission`, pinned by the new generated
+   set `protocol/vectors/transfer-admission/`. In order: outside `0…TransferBounds.MAX_TRANSFER_SIZE_BYTES`
+   (the existing 2 GiB) → refused; no expected size (the download was not requested from a manifest entry)
+   → refused; offer `size_bytes` ≠ the manifest entry's → refused; free space unreadable → refused (fails
+   closed); free space < `size_bytes` + **256 MiB** reserve → refused as `DISK_FULL`. The expected size is
+   the `size_bytes` of the entry `requestDownload` was given — the one the user browsed — captured at
+   request time. A refusal sends the existing `TRANSFER_CANCEL { reason: "error" }`, so the provider frees
+   its token and bulk slot at once instead of waiting out 30 s. **The 256 MiB reserve is a product
+   decision** taken for this amendment: it keeps the phone usable and leaves room for the database, the
+   whole-file re-hash and the OS.
+2. **Concurrent transfers and temporary storage.** One download runs at a time (`BulkOperationGate`), the
+   `.part` is the only temporary file and promotion is a same-filesystem rename, so `size + reserve` is the
+   whole reservation. The verified cache's existing LRU bound (2 GiB) is unchanged.
+3. **A byte budget while receiving.** `TransferByteBudget` admits a chunk only while the running total stays
+   within `size_bytes`; `ByteBudgetChunkSink` (both platforms) wraps the writer, so a chunk past the budget
+   **never reaches the `.part`** — the sink refuses it (`ChunkRefusedException` / `ChunkRefused`) and the
+   transport ends the transfer as `PROTOCOL_ERROR`. The existing chunk-index and trailing-byte checks and
+   the size + SHA-256 re-check from disk at promotion are unchanged and still run.
+4. **Storage failures end the transfer at once.** iOS `ChunkSink.onChunk` now `throws`; a failed write (a
+   full disk included) ends `fetch` as `IO_ERROR` without reading further. Android already mapped a write
+   `IOException` to `IO_ERROR`; a failure to open the `.part` is now a terminal `IO_ERROR` too. In every
+   failure, cancellation, timeout and session boundary the `.part` is deleted (unchanged paths, now
+   reached by these failures as well).
+
+Unchanged: SPKI pinning before the token, single-use constant-time tokens, generation scope, the 30 s token
+deadline, SEC-005's keep-accepting rule, SHA-256 verification from disk, and the provider-side size guard.
+**No wire change.** Regressions: `SharedLibraryResourceLimitsTest` (Android, 12 — admission, the budget,
+the open failure, a revocation mid-transfer, and the manifest cases of ADR-013 Amendment A1) and
+`TransferByteBudgetTests` (iOS, 3, real TLS). The iOS coordinator is in the app target (no unit-test
+bundle); its admission and budget are the tested pure types, wired exactly as Android's.

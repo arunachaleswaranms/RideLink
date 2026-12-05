@@ -9,7 +9,7 @@ import XCTest
 /// The mirror is `com.ridelink.core.protocol.TransferMessagesVectorTest`, running the **same
 /// file**.
 final class TransferMessagesVectorTests: XCTestCase {
-    private let expectedRowCount = 44
+    private let expectedRowCount = 46
 
     private func document() throws -> [String: Any] {
         // swiftlint:disable:next force_cast

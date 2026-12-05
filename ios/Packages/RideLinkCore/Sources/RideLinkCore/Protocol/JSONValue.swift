@@ -22,6 +22,16 @@ public indirect enum JSONValue: Codable, Equatable, Sendable {
             self = .number(value)
         } else if let value = try? container.decode(String.self) {
             self = .string(value)
+        } else if decoder.codingPath.count >= FrameLimits.maxJsonNestingDepth {
+            // SEC-001's second line: what is left is a container, and this one would sit at depth
+            // `codingPath.count + 1` (the outermost value is depth 1, whether it is an envelope or a
+            // bare `JSONValue`). `EnvelopeCodec` already refuses such a frame before decoding; this
+            // keeps the type's own recursion bounded for any caller that does not go through it.
+            // Scalars are decoded first so a scalar inside a container at the limit is still fine.
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "JSON nesting exceeds \(FrameLimits.maxJsonNestingDepth)"
+            )
         } else if let value = try? container.decode([JSONValue].self) {
             self = .array(value)
         } else if let value = try? container.decode([String: JSONValue].self) {

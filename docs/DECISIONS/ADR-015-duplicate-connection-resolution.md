@@ -86,6 +86,12 @@ below, which corrects an earlier draft of this rationale that claimed otherwise.
 | Inbound connection from a peer whose session already reached `CONNECTED` | `ERROR { code: "session_already_active", fatal: true }`, closed immediately. No HELLO processing, no state change, no effect on the live session |
 | Inbound connection while `RECONNECTING` | Ordinary reconnect attempt, subject to the rule. The survivor resumes the existing `session_id` |
 
+*Note (3 December 2026, integration): the loser still receives `BYE { reason: "duplicate_connection" }` first.
+What follows it differs by platform: iOS closes with TLS `close_notify`, then FIN; Android shuts the TCP send
+direction down and then closes, so it sends FIN without `close_notify` ([ADR-012 Amendment A6](ADR-012-spki-peer-identity.md),
+[ADR-007 Amendment A3](ADR-007-control-channel-over-tcp-tls.md)). Every reader treats either as a close, and
+the frame before it is length-prefixed, so the `BYE` is read whole either way. No wire change.*
+
 Closing a duplicate is **not** a fault and **not** a state transition (ARCHITECTURE §3 rule 6).
 `duplicate_connection` must not increment `reconnect_count`, must not raise a user-visible error,
 and must not be logged as an error. `BYE` already suppresses reconnect, so the loser does not
@@ -150,3 +156,17 @@ have initiated the surviving connection.
 [ADR-010 Amendment A2](ADR-010-internal-leader-election.md#amendment-a2--26-august-2026--correction-to-amendment-a1) and
 [ARCHITECTURE §4.2](../ARCHITECTURE.md#42-duplicate-and-simultaneous-connections) carry the same
 correction.
+
+## Amendment A3 — 29 November 2026 — candidates are compared only with their own identity
+
+SEC-003 (STATUS §4 problem 143). The rule — the connection initiated by the larger `conn_tiebreak`
+survives — is unchanged. Its *scope* was wrong in the implementation on both platforms: the arbiter
+held one inbound and one outbound candidate for the whole listener, so connections from two
+different hosts were resolved against each other, a second same-direction candidate overwrote and
+leaked the first, and a tie closed only one of two sockets. Candidates are now held per remote
+identity — the claimed `peer_id` **and** the SPKI the certificate proved — so only connections from
+the same identity are ever compared; a newer same-direction candidate displaces the older, which is
+closed with `BYE duplicate_connection`; a tie closes both; at most 8 identities are held; and every
+candidate leaves by exactly one route that promotes or closes it. Full decision:
+[ADR-030 §4](ADR-030-unauthenticated-connection-admission.md). No wire change; `vectors/dedup/` is
+unchanged because the comparison itself is unchanged.

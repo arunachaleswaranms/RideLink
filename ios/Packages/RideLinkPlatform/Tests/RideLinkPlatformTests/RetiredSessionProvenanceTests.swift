@@ -226,6 +226,9 @@ final class RetiredSessionProvenanceTests: XCTestCase {
             let captured_live = await sut.manager.currentReadBinding()
             let live = try XCTUnwrap(captured_live)
 
+            // ADR-031 §3: a PONG counts only when it answers a PING this side issued on this connection, so
+            // the PING is issued through production's own ledger, with the t1 `pong(index:)` will echo.
+            _ = await sut.manager.issuePingForTest(proposedT1: -Self.absurdRttUs)
             await sut.manager.handleFrame(binding: live, envelope: Self.pong(index: 0))
 
             let refused = await sut.manager.retiredConnectionFrames

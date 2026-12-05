@@ -76,6 +76,16 @@ complexity:
   # real-TLS test coverage, and STATUS §4 problem 18 says the refactor belongs in a change that is
   # *only* that refactor. Problem 18 is escalated to Medium in STATUS to record that the headroom
   # this note buys is the last of it.
+  #
+  # Phase 5B.3 (3 December 2026) raised this to 740 for `ControlSessionManager` (693 -> 735 counted
+  # lines with ADR-031 Amendment A1's lifetime fence, STATUS §4 problem 167). That was a global
+  # relaxation: every class in every module could then grow to 740 unnoticed. The final security
+  # acceptance (3 December 2026) restored 700 here and moved the exception onto the one class that
+  # needs it, as a temporary class-scoped `@Suppress("LargeClass")` on `ControlSessionManager`
+  # (STATUS §4 problem 18). The security integration with `origin/main` (3 December 2026) keeps both,
+  # and never raised the threshold. Measured at 700 on the integrated tree: `ControlSessionManager` is
+  # the only class in any module that exceeds it. The suppression is removed by problem 18's
+  # `PairingController` extraction.
   LargeClass:
     threshold: 700
 

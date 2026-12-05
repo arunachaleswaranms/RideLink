@@ -690,3 +690,202 @@ Activity recreation was not confounded by a 20 s main-thread block.
 
 **No production source changed in this requalification.** Neither new finding blocks a row that the
 available setup can run, and both belong to Phase 9A.5's library and notification work.
+
+## 15. Phase 9A.5 post-merge Security and Android physical qualification (10 October 2026)
+
+> **Superseded the same day.** This section records the state before the OnePlus was reachable (ADB listed
+> only an emulator; Security attempt 2 still running). The later 10 October physical run — installation,
+> L-07/L-08 and the lock-screen evidence — is [PHASE9A5_ANDROID_PHYSICAL.md](PHASE9A5_ANDROID_PHYSICAL.md).
+> This section was committed on 3 December 2026 and reached `main` through the security-remediation
+> integration; it is kept unchanged below as the record of that moment.
+
+**Physical qualification: BLOCKED — no physical ADB target available at the preflight.**
+No Phase 9A.5 APK has been installed and no physical case has run in this session. Sections 1–14
+remain the historical Phase 9A evidence; their APK and results do not qualify Phase 9A.5.
+This section will record the final Security rerun result separately from the hardware blocker.
+
+### 15.1 Source and Security gate
+
+- Initial checkout: clean `phase9a-5/release-ux-library` at
+  `a36a274bebdc8f11f042bf08250a4ddb7d04182e`. No uncommitted changes were discarded.
+- Fetched `origin/main`, switched to `main`, and fast-forwarded to
+  `4104e81fa5ce9bd197d2d1b6769966e47be590d1`. Tree:
+  `71f5fd0bec0c7c2621be4f69b2a274e6e55cf0f5`, identical to the approved head.
+- PR #18 is merged. Its successful Security run used synthetic merge commit
+  `91a832c6ef9189be85fa023ed9a956b4be079003`; the GitHub commit API confirms that commit has the
+  same tree too. Thus the actual PR checkout, not merely the PR head, had identical source.
+- [Post-merge CI 38026957397](https://github.com/arunachaleswaranms/RideLink/actions/runs/38026957397):
+  Android and iOS jobs both **SUCCESS**.
+- [Post-merge Security 38026957430](https://github.com/arunachaleswaranms/RideLink/actions/runs/38026957430),
+  attempt 1: **CANCELLED**. Swift job `114139716506` has the explicit annotation
+  `The job has exceeded the maximum execution time of 45m0s`.
+  Job started 05:16:45 UTC; `xcodebuild` ran 05:17:32–06:01:51 (44m19s), was cancelled,
+  and analysis was skipped. Cleanup ended at 06:02:39. Java/Kotlin CodeQL, Gitleaks,
+  local-only policy and wrapper validation succeeded. Dependency review is PR-only and was skipped.
+- The workflow uses `security-${{ github.ref }}` concurrency with cancellation enabled, but no
+  newer Security run overlapped this run. The timeout annotation establishes the cancellation
+  cause; the recorded actor identifies the trigger, not a person cancelling the run.
+- Comparison with [PR Security 38024911319](https://github.com/arunachaleswaranms/RideLink/actions/runs/38024911319):
+  Swift job `114133592734` succeeded, including analysis, in 27m20s; its build took 24m31s.
+  Both used `macos-26-arm64` image `20260907.0351.1`, Xcode 26.6, and CodeQL CLI 2.27.2.
+  Package resolution took 8m53s versus 8m14s. The conspicuous difference was a log-silent
+  interval around `RideLinkPlatform` arm64 module/compile work: **21m44s** (05:36:29–05:58:13)
+  versus **2m39s** in the PR job. Compiler output resumed and continued until 28 seconds before
+  cancellation. This is evidence of an unusually slow instrumented build, not a proven deadlock.
+  No CPU, memory or swap telemetry was captured, so resource contention is not established.
+  A cancellation before analysis is not evidence of a security vulnerability.
+- A full rerun of the existing workflow was requested through the authenticated GitHub API,
+  retaining the merged SHA and unchanged workflow. **Attempt 2 is IN PROGRESS**; it started
+  06:57:08 UTC. Security is not yet labelled PASS.
+
+### 15.2 Exact qualification artifact — built, not installed
+
+The existing sideload procedure built from the clean merged tree before documentation edits.
+The artifact has its own filename and does not replace the Phase 9A APK.
+
+```text
+source_revision: 4104e81fa5ce9bd197d2d1b6769966e47be590d1
+source_tree: 71f5fd0bec0c7c2621be4f69b2a274e6e55cf0f5
+working_tree_at_build: clean
+apk: android/app/build/sideload/ridelink-android-4104e81fa5ce.apk
+apk_sha256: 7cdcfc29c945fbd461e98f57f31e141c29b34101b3d857c9df0a8e9f5b80fb75
+signer_certificate_sha256: 51d88fc76947c7027fa8fad18a77961c4d1e5c14e950c70d6888ada9240b3ee2
+package: com.ridelink.app
+version_name: 0.1.0
+version_code: 1
+build_type: release (not debuggable)
+min_sdk: 31
+target_sdk: 36
+build_tools: 36.0.0
+jdk: openjdk version "21.0.12.1" 2026-08-18
+built_at_utc: 2026-10-10T07:02:36Z
+host: Apple Silicon arm64; macOS 26.6.2 (25G83)
+```
+
+`apksigner verify` and `zipalign -c -P 16 4` succeeded. `aapt2` independently confirmed package,
+version, SDK levels and no debuggable manifest flag; generated release `BuildConfig` has
+`DEBUG=false`, `BUILD_TYPE=release`, and the exact source revision, also found in the APK's
+`classes3.dex`. The signer matches the preserved Phase 9A signer.
+
+The old `ridelink-android-d2cd71a82ab2.apk` still hashes to
+`094695fa75d5d1fdfdfe23dd446e7d6e1aeb54b06eadd7369596cf5ddc0e7fba`.
+Its provenance record and all earlier qualification sections are preserved.
+
+### 15.3 Device and case results
+
+Preflight `adb devices -l` listed **only `emulator-5554`**, model `sdk_gphone64_arm64`;
+`adb mdns services` returned no services. No device-targeted test command was sent to it.
+Expected physical device: OnePlus Nord 5 / CPH2707, Android 16 / API 36.
+**Current device identity, OS build, installed APK, library count and settings are unverified**;
+the historical fingerprint in §14 must not be copied forward as a current observation.
+
+Every row below targets the exact APK and signer in §15.2. Procedure references are TEST_PLAN
+§4.3a and this document's §6.2–6.7 / §14.4. No phone logs, timings, screenshots or UI observations
+exist for these rows in this session; no new product defect is inferred from the absent device.
+
+| Test ID | Procedure to execute | Expected result | Actual result / evidence | Status | Defect |
+|---|---|---|---|---|---|
+| L-06 | Confirm ~3,460 stored tracks; cold launch and immediate touch; open Library; repeated search/clear; every sort; rapidly scroll first-to-last; Library/Home navigation | Prompt usable UI; no ANR, crash or multi-second freeze; record launch/frame/action timings and crash/ANR logs | Not executed; no physical target or current library count | **BLOCKED** | None observed; requalifies 114 |
+| L-07 | Import non-overlapping test folder A, B and an individually selected fixture; rescan A; exercise a missing disposable A fixture and rescan A again | B and the individually selected file remain playable; only absent A fixture becomes missing; no unintended source changes | Not executed; no physical target | **BLOCKED** | None observed; requalifies 115 |
+| L-08 | Select Music; inspect name, counts, nested-folder and recording-folder summary; cancel before indexing; confirm exclusion; observe scan/check/index/hash progress; cancel during indexing; repeat to completion | Real counts and status; exclusion honoured; partial completed rows retained on cancel; repeat creates no same-URI duplicates or unexpected loss | Not executed; no physical target | **BLOCKED** | None observed |
+| Q-01 | Queue three entries including one duplicate; Play with no selection; select, reorder, remove exactly one duplicate, clear with confirmation; Previous/Play/Pause/Next; rapid selections; Clear immediately followed by Pause and Play; empty-queue Play | Correct entry and latest intent; clear stops; removed music never resumes; no stale playback effects | Not executed; no physical target. Precise in-flight race coverage needs deterministic instrumentation or **MANUAL REQUIRED** subcase recording; prior emulator regressions are not this APK's physical result | **BLOCKED** | None observed; physical smoke for 120 |
+| N-01 | Music only: inspect shade, lock-screen card, notification extras, MediaSession and service types; use rendered transport controls | Title/artist and transport; no intercom/microphone text or Mute/End intercom; one music session and mediaPlayback service | Not executed; no physical target | **BLOCKED** | None observed; requalifies 112 |
+| N-02 | At least three consecutive tracks; compare app, MediaSession, shade and real lock-screen after each transition, including play/pause | Title, artist, artwork, duration and state follow every transition | Not executed; no physical target. Visual inspection of SystemUI remains required; a dumpsys-only match cannot pass this row | **BLOCKED** | None observed; requalifies 116 |
+| Lifecycle | Repeat §14.4's compact smoke: Home/return twice, five recreations plus restored orientation, task-switch/return, screen off under real keyguard (~75s), wake/unlock, playback controls and end-of-queue teardown | One session/player/FGS while playing; music continues through supported transitions; no ANR/crash, mic capture or orphan after stop; UI catches up | Not executed; no physical target. Actual lock/unlock and Recents interactions require observable device/UI evidence | **BLOCKED** | None observed |
+| N-03 / N-04 | Live intercom notification actions; notifications-denied intercom case | Separate working intercom surface / documented denial behaviour | No authenticated second phone | **DEFERRED** | 113/119 physical debt remains |
+| Q-02 and peer-dependent Android gates | Authenticated ownership, live voice, session and capture cases | Existing plan's peer-dependent pass conditions | No authenticated second phone | **DEFERRED** | No closure claimed |
+| Physical iOS / two-phone sync and voice | Phase 9B and existing two-device matrix | Existing plan's hardware gates | No physical iPhone or authenticated second phone | **DEFERRED** | No closure claimed |
+
+L-07's published procedure says to delete one A file. **Do not delete or rename the user's music.**
+Use clearly labelled disposable synthetic media in separate non-overlapping folders outside Music;
+remove only a fixture created for this test and record the adaptation. If disposable fixtures cannot
+be used, leave the missing-file subcase **MANUAL REQUIRED**, not PASS. Do not patch the database,
+reset the library, or rescan unrelated sources to manufacture a passing result. Overlapping SAF
+trees have the documented ADR-005 A2 identity limitation; do not confuse that with duplicate
+insertion of the same location URI.
+
+### 15.4 Resume without erasing the installation or the library
+
+First complete the Security gate, then connect the phone via its own Wireless debugging screen
+on the same reachable network. If pairing is needed, enter the code interactively; never record it:
+
+```sh
+gh api repos/arunachaleswaranms/RideLink/actions/runs/38026957430 \
+  --jq '{head_sha,run_attempt,status,conclusion,html_url}'
+gh api repos/arunachaleswaranms/RideLink/actions/runs/38026957430/jobs \
+  --jq '.jobs[] | {name,status,conclusion}'
+adb devices -l
+adb mdns services
+adb pair <phone-ip>:<pairing-port>     # only if pairing is required
+adb connect <phone-ip>:<debugging-port>
+```
+
+Select the actual physical serial from `adb devices -l`, not a remembered LAN address. The following
+preflight is read-only and aborts for an emulator, wrong model, or wrong OS. Keep serials, addresses
+and raw device output local:
+
+```sh
+(
+  set -eu
+  RIDELINK_SERIAL='<verified-physical-adb-serial>'
+  case "$RIDELINK_SERIAL" in emulator-*|'') exit 1 ;; esac
+  test "$(adb -s "$RIDELINK_SERIAL" get-state)" = device
+  test -z "$(adb -s "$RIDELINK_SERIAL" shell getprop ro.boot.qemu | tr -d '\r')"
+  test "$(adb -s "$RIDELINK_SERIAL" shell getprop ro.kernel.qemu | tr -d '\r')" != 1
+  test "$(adb -s "$RIDELINK_SERIAL" shell getprop ro.product.manufacturer | tr -d '\r')" = OnePlus
+  test "$(adb -s "$RIDELINK_SERIAL" shell getprop ro.product.model | tr -d '\r')" = CPH2707
+  test "$(adb -s "$RIDELINK_SERIAL" shell getprop ro.build.version.release | tr -d '\r')" = 16
+  test "$(adb -s "$RIDELINK_SERIAL" shell getprop ro.build.version.sdk | tr -d '\r')" = 36
+  adb -s "$RIDELINK_SERIAL" shell getprop ro.build.display.id
+  adb -s "$RIDELINK_SERIAL" shell getprop ro.build.fingerprint
+  adb -s "$RIDELINK_SERIAL" shell pm path com.ridelink.app
+  adb -s "$RIDELINK_SERIAL" shell dumpsys package com.ridelink.app
+)
+```
+
+Before installing, pull the existing `base.apk` using the path from `pm path` to a new local evidence
+directory and run `tools/sideload/android.sh verify <pulled-apk>`. Record its hash, signer, version,
+permissions, current library count and queue state. Stop if its signer differs from §15.2 or its
+version is newer. An in-place update preserves app data/trust but runs the Room 2→3 migration;
+restoring an old APK is not a safe database rollback. If any action would require uninstalling or
+wiping app data, explain the loss of library state, grants/trust and settings and obtain approval
+first. Do not use `--clean`, `pm clear`, uninstall, `-d`, or instrumentation installation as a shortcut.
+
+After those checks and a green Security result, use the existing signed bytes:
+
+```sh
+(
+  set -eu
+  RIDELINK_SERIAL='<verified-physical-adb-serial>'
+  RIDELINK_APK='android/app/build/sideload/ridelink-android-4104e81fa5ce.apk'
+  test "$(git rev-parse HEAD)" = 4104e81fa5ce9bd197d2d1b6769966e47be590d1
+  test "$(gh api repos/arunachaleswaranms/RideLink/actions/runs/38026957430 \
+    --jq '.conclusion')" = success
+  tools/sideload/android.sh verify "$RIDELINK_APK"
+  printf '%s  %s\n' \
+    7cdcfc29c945fbd461e98f57f31e141c29b34101b3d857c9df0a8e9f5b80fb75 \
+    "$RIDELINK_APK" | shasum -a 256 -c -
+  # Proceed only after signer, installed-version and physical-target checks above:
+  tools/sideload/android.sh install -s "$RIDELINK_SERIAL" "$RIDELINK_APK"
+)
+```
+
+The install helper reads the installed bytes back and requires an exact hash match. Confirm the
+same revision in the app's local diagnostics export. If this checkout later moves, keep the artifact
+and use an isolated checkout at the pinned SHA; do not reset or discard working changes to resume.
+
+For each case record UTC start/end, procedure/subcase counts, expected/actual state and verdict;
+scope logcat to RideLink and relevant ActivityManager events within that window. Capture cold-start
+`am start -W`, `dumpsys gfxinfo com.ridelink.app framestats`, `dumpsys media_session`,
+`dumpsys activity services com.ridelink.app`, and app-only notification details as relevant.
+Do not clear existing device logs. Keep raw dumps/screenshots private and inspect them before
+sharing: the notification shade can contain unrelated messages. Prefer synthetic track labels or
+redacted metadata comparisons. Record failures with a new defect ID and reproducible steps; do not
+change application code while qualifying this artifact.
+
+Local host evidence is under `/private/tmp/ridelink-9a5-qualification/` (temporary, not committed):
+original and PR Swift logs, job/run/check-annotation API snapshots, timing comparison, and APK
+provenance. GitHub run/job links above provide the durable Security references.
+
+**Acceptance remains BLOCKED.** A built APK and green software gates cannot substitute for these
+phone results, and this scope cannot establish Phase 9 completion or V1 readiness.

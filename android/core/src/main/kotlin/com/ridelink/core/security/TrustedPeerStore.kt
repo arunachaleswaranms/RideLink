@@ -40,18 +40,49 @@ interface TrustedPeerStore {
     fun remember(peer: TrustedPeer)
 
     /**
-     * The explicit user action that makes a re-pair (and a fresh SAS on both screens) possible.
+     * Refreshes `last_seen_at` on the record that **still** pins [identitySpkiSha256] for [peerId],
+     * and does nothing otherwise. Never creates a record: a refresh that arrives after the user forgot
+     * the peer — an event still queued, a callback still in flight — must not bring the pin back
+     * (SEC-007). Returns whether a record was refreshed. A failure to persist a timestamp is not
+     * reported: it changes nothing about trust.
+     */
+    fun touch(
+        peerId: PeerId,
+        identitySpkiSha256: SpkiHash,
+        lastSeenAtEpochSeconds: Long,
+    ): Boolean
+
+    /**
+     * The explicit user action that makes a re-pair (and a fresh SAS on both screens) possible, and
+     * SEC-007's revocation.
      *
      * Removes **only** [peerId]'s record: never another peer's, and never anything that is not a
      * trusted-peer record (the identity key, the local `peer_id`, the library and settings live
-     * elsewhere and are not reachable from here). A no-op for an unknown [peerId].
+     * elsewhere and are not reachable from here). An unknown [peerId] is [ForgetOutcome.NOT_STORED],
+     * never an error.
      *
-     * An implementation that cannot make the removal durable must **throw** rather than return, and
-     * must leave the record trusted in memory too: a forget that silently fails would report success
-     * to a user who then trusts a code that was never asked for. Production code reaches this only
-     * through `ControlSessionManager.trustGate`, which serialises it with the trust gate.
+     * The record is removed from what this process trusts **first and unconditionally** — from the
+     * moment this returns, [byPeerId] no longer answers it, whatever happens to the file. Only then is
+     * the removal persisted, and the outcome says which of three things is true. [ForgetOutcome.NOT_PERSISTED]
+     * means the record may be read back after a restart; calling [forget] again retries the write even
+     * though the record is no longer in memory. Nothing is thrown: a forget that did not reach storage is
+     * reported, never mistaken for success (ADR-012 Amendment A4; Amendment A10 reconciles it with
+     * Amendment A1's Forget, which is offered only in `IDLE`). Production code reaches this only through
+     * `ControlSessionManager.trustGate`, which serialises it with the trust gate (ADR-012 Amendment A1).
      */
-    fun forget(peerId: PeerId)
+    fun forget(peerId: PeerId): ForgetOutcome
+}
+
+/** What [TrustedPeerStore.forget] achieved (SEC-007). Never reported to the user as success unless [FORGOTTEN]. */
+enum class ForgetOutcome {
+    /** Removed from memory, and storage no longer holds it. */
+    FORGOTTEN,
+
+    /** Nothing was stored for that `peer_id`, in memory or in storage. */
+    NOT_STORED,
+
+    /** Removed from memory for this process, but storage could not be rewritten. Retry. */
+    NOT_PERSISTED,
 }
 
 /** Thrown when [TrustedPeerStore.remember] would change a stored pin without an explicit [TrustedPeerStore.forget]. */
@@ -96,7 +127,17 @@ class InMemoryTrustedPeerStore(
         }
     }
 
-    override fun forget(peerId: PeerId) {
-        synchronized(lock) { peers.remove(peerId.value) }
-    }
+    override fun touch(
+        peerId: PeerId,
+        identitySpkiSha256: SpkiHash,
+        lastSeenAtEpochSeconds: Long,
+    ): Boolean =
+        synchronized(lock) {
+            val existing = peers[peerId.value]?.takeIf { it.identitySpkiSha256 == identitySpkiSha256 } ?: return false
+            peers[peerId.value] = existing.copy(lastSeenAtEpochSeconds = lastSeenAtEpochSeconds)
+            true
+        }
+
+    override fun forget(peerId: PeerId): ForgetOutcome =
+        synchronized(lock) { if (peers.remove(peerId.value) != null) ForgetOutcome.FORGOTTEN else ForgetOutcome.NOT_STORED }
 }

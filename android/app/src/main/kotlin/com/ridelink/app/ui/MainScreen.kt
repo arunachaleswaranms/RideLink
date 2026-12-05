@@ -21,10 +21,12 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import com.ridelink.app.library.SharedLibraryCoordinator
 import com.ridelink.app.music.MusicCoordinator
 import com.ridelink.app.resync.ResyncCoordinator
@@ -292,9 +294,14 @@ internal fun PairingCard(
             verticalArrangement = Arrangement.spacedBy(RideSpace.md),
         ) {
             Text("Check the code", style = MaterialTheme.typography.titleMedium)
+            // SEC-009: the name is the other phone's own claim, sanitised but never verified — labelled
+            // as such, one line, clipped, so it cannot pose as part of the code or push it off the card.
             Text(
-                prompt.peerDisplayName.ifEmpty { "Nearby phone" },
+                reportedNameLabel(prompt.peerDisplayName),
                 style = MaterialTheme.typography.bodyMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.clipToBounds(),
             )
             Text(
                 prompt.sas6.chunked(SAS_GROUP_SIZE).joinToString(" "),
@@ -304,7 +311,8 @@ internal fun PairingCard(
                 textAlign = TextAlign.Center,
             )
             Text(
-                "Both phones must show the same six digits. If they differ, tap They differ.",
+                "Both phones must show the same six digits. If they differ, tap They differ. Any phone can " +
+                    "report any name; only the six digits show which phone this is.",
                 style = MaterialTheme.typography.bodySmall,
             )
             FlowRow(

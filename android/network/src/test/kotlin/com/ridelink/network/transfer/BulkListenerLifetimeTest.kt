@@ -68,12 +68,9 @@ class BulkListenerLifetimeTest {
             releaseBind.await()
             val server = ServerSocket(0)
             bound.add(server)
-            // Blocks in a real accept() exactly as the production `acceptOne` does; no test here
-            // ever dials, so the error below is genuinely unreachable.
-            return ControlListener(server) { s ->
-                s.accept()
-                error("unreachable: no test in this class ever dials a bulk listener")
-            }
+            // The listener blocks in a real accept() on its own loop exactly as production does; no
+            // test here ever dials, so the upgrade below is genuinely unreachable.
+            return ControlListener(server) { error("unreachable: no test in this class ever dials a bulk listener") }
         }
 
         override suspend fun connect(

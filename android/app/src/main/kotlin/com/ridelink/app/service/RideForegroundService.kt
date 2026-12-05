@@ -188,10 +188,14 @@ class RideForegroundService : Service() {
         val coordinator = RideMediaSessionSource.coordinator
         if (player != null && coordinator != null) {
             mediaSession =
+                // SEC-010: the session sees only MusicSessionPlayer, which routes transport to the
+                // coordinator and refuses everything else, and every controller is granted only
+                // that transport (ADR-022 Amendment A2).
                 MediaSession
                     .Builder(this, MusicSessionPlayer(player, coordinator))
                     .setId(MEDIA_SESSION_ID)
                     .setSessionActivity(openAppIntent())
+                    .setCallback(ExternalControllerCallback)
                     .build()
             player.addListener(playerListener)
         }

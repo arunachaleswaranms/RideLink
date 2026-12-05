@@ -39,15 +39,19 @@ public func newMsgId() -> String { UUID().uuidString }
 
 /// Builds the fixed envelope + type-specific payload for every Phase 1a session message.
 public enum ControlMessages {
+    /// PROTOCOL §4.1 HELLO: exactly five payload fields, pinned by `protocol/vectors/hello/`.
+    ///
+    /// **There is deliberately no device metadata here** (SEC-008, ADR-012 Amendment A9). HELLO is
+    /// written before the trust gate to whoever completed TLS, so a device name, platform, OS version
+    /// or app version would be handed to an unauthenticated stranger — and no receiver ever read one.
+    /// The human-readable name a user confirms travels only in PAIR_REQUEST (§4.5), only during an
+    /// explicit pairing, and is sanitised where it enters. Do not add a field to this payload without
+    /// a PROTOCOL change, an ADR amendment and a vector row.
     public static func hello(
         localPeerId: PeerId,
         sessionId: SessionId,
         seq: Int64,
         sentAtMonoUs: Int64,
-        displayName: String,
-        platform: String,
-        osVersion: String,
-        appVersion: String,
         sessionIdProposal: SessionId,
         connTiebreak: ConnTiebreak,
         identitySpkiSha256: SpkiHash
@@ -60,10 +64,6 @@ public enum ControlMessages {
             sentAtMonoUs: sentAtMonoUs,
             payload: [
                 "peer_id": .string(localPeerId.value),
-                "display_name": .string(displayName),
-                "platform": .string(platform),
-                "os_version": .string(osVersion),
-                "app_version": .string(appVersion),
                 "protocol_versions": .array([.number(Double(ProtocolVersion.current))]),
                 "session_id_proposal": .string(sessionIdProposal.value),
                 // Advisory only (PROTOCOL §4.1): cross-checked against the TLS certificate, and a

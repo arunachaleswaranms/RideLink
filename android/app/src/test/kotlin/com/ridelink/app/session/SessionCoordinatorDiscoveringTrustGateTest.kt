@@ -50,7 +50,10 @@ class SessionCoordinatorDiscoveringTrustGateTest {
             coordinator.handleControlEvent(ControlEvent.PairingRequired(remotePeerId))
             assertEquals(SessionStatus.DISCOVERING, coordinator.state.value.status, "a code on screen is not a transition")
 
-            // Both users confirmed; PairingExchange wrote the pin.
+            // Both users confirmed; PairingExchange wrote the pin. It does that itself, before the
+            // event is emitted — the coordinator's refresh is `touch`, which never creates a record
+            // (SEC-007; ADR-012 Amendment A10). The fixture therefore performs the write production does.
+            trustedPeers.remember(remotePeer)
             coordinator.handleControlEvent(ControlEvent.PairingSucceeded(remotePeer))
             assertEquals(SessionStatus.CONNECTING, coordinator.state.value.status, "the trust gate passed")
             assertNotNull(trustedPeers.bySpki(remotePeer.identitySpkiSha256), "the pin is behind the transition")
@@ -126,8 +129,6 @@ class SessionCoordinatorDiscoveringTrustGateTest {
                             LocalHandshakeIdentity(
                                 displayName = "test-device",
                                 platform = "android",
-                                osVersion = "test",
-                                appVersion = "test",
                                 connTiebreak = ConnTiebreak("1".repeat(32)),
                                 identitySpkiSha256 = SpkiHash("sha256:" + "ab".repeat(32)),
                             ),

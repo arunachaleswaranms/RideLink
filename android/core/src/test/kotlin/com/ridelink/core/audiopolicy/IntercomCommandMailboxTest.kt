@@ -81,6 +81,25 @@ class IntercomCommandMailboxTest {
     }
 
     /**
+     * STATUS §4 problem 164: [IntercomCommandMailbox.pending] is the drain a producer projects the gate
+     * over, so it must be exactly what [IntercomCommandMailbox.poll] would return, in the same order, and
+     * reading it must change nothing.
+     */
+    @Test
+    fun `pending is the poll order and removes nothing`() {
+        val mailbox = IntercomCommandMailbox()
+        mailbox.offer(IntercomInput.PttHeld(true))
+        mailbox.offer(IntercomInput.UserMuted(true))
+        mailbox.offer(IntercomInput.PolicySelected(IntercomPolicy.MODE_C))
+        mailbox.offer(IntercomInput.PttHeld(false))
+        val pending = mailbox.pending()
+        assertEquals(pending, mailbox.pending(), "reading is idempotent")
+        assertEquals(3, mailbox.size, "reading removes nothing")
+        assertEquals(pending, generateSequence { mailbox.poll() }.toList(), "pending is exactly the drain, in order")
+        assertTrue(mailbox.pending().isEmpty())
+    }
+
+    /**
      * **The guarantee the fixed drain order buys.** [IntercomTransmission] is deliberately not
      * commutative across kinds — a policy switch and a capture close reset the gate's transient
      * state — so what callers need is not an order-blind reducer but an order-blind *pipeline*. Every

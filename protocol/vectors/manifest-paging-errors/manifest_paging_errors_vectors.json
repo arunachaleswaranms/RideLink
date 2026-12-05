@@ -6,6 +6,19 @@
     "A concurrent Begin implicitly aborts whatever sync was open, without itself being an error for the new sync.",
     "MANIFEST_ABORT and a control-link loss both discard staging silently — committed: false, error: null — because neither is a receiver-side fault."
   ],
+  "constants": {
+    "max_items": 50000,
+    "max_staged_bytes": 33554432,
+    "item_overhead_bytes": 64
+  },
+  "entry_filler": {
+    "work_key": "k",
+    "title": "t",
+    "artist": "a",
+    "album": "al",
+    "codec": "mp3",
+    "filename": "f.mp3"
+  },
   "rows": [
     {
       "name": "happy-path-single-page-commits",
@@ -907,6 +920,727 @@
         "committed": true,
         "final_revision": 9
       }
+    },
+    {
+      "name": "page-exceeding-announced-entries-aborts-before-end",
+      "previous_revision": 6,
+      "events": [
+        {
+          "kind": "Begin",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "kind_field": "full",
+          "manifest_revision": 7,
+          "base_revision": null,
+          "total_entries": 1,
+          "total_removed": 0
+        },
+        {
+          "kind": "Page",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "manifest_revision": 7,
+          "page_index": 0,
+          "entries": [
+            {
+              "content_hash": null,
+              "quick_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            {
+              "content_hash": null,
+              "quick_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            }
+          ],
+          "removed": []
+        }
+      ],
+      "expect": {
+        "error": "manifest_sequence_error",
+        "committed": false,
+        "final_revision": 6
+      },
+      "_note": "BEGIN announced 1 entry; a page carrying 2 is refused on arrival, not at MANIFEST_END."
+    },
+    {
+      "name": "pages-accumulating-past-announced-entries-abort",
+      "previous_revision": 6,
+      "events": [
+        {
+          "kind": "Begin",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "kind_field": "full",
+          "manifest_revision": 7,
+          "base_revision": null,
+          "total_entries": 2,
+          "total_removed": 0
+        },
+        {
+          "kind": "Page",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "manifest_revision": 7,
+          "page_index": 0,
+          "entries": [
+            {
+              "content_hash": null,
+              "quick_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            {
+              "content_hash": null,
+              "quick_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            }
+          ],
+          "removed": []
+        },
+        {
+          "kind": "Page",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "manifest_revision": 7,
+          "page_index": 1,
+          "entries": [
+            {
+              "content_hash": null,
+              "quick_id": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+            }
+          ],
+          "removed": []
+        }
+      ],
+      "expect": {
+        "error": "manifest_sequence_error",
+        "committed": false,
+        "final_revision": 6
+      }
+    },
+    {
+      "name": "removals-exceeding-announced-abort",
+      "previous_revision": 6,
+      "events": [
+        {
+          "kind": "Begin",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "kind_field": "delta",
+          "manifest_revision": 7,
+          "base_revision": 6,
+          "total_entries": 1,
+          "total_removed": 1
+        },
+        {
+          "kind": "Page",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "manifest_revision": 7,
+          "page_index": 0,
+          "entries": [
+            {
+              "content_hash": null,
+              "quick_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+          ],
+          "removed": [
+            "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+          ]
+        }
+      ],
+      "expect": {
+        "error": "manifest_sequence_error",
+        "committed": false,
+        "final_revision": 6
+      }
+    },
+    {
+      "name": "empty-pages-beyond-announced-items-abort",
+      "previous_revision": 6,
+      "events": [
+        {
+          "kind": "Begin",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "kind_field": "full",
+          "manifest_revision": 7,
+          "base_revision": null,
+          "total_entries": 2,
+          "total_removed": 0
+        },
+        {
+          "kind": "Page",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "manifest_revision": 7,
+          "page_index": 0,
+          "entries": [],
+          "removed": []
+        },
+        {
+          "kind": "Page",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "manifest_revision": 7,
+          "page_index": 1,
+          "entries": [],
+          "removed": []
+        },
+        {
+          "kind": "Page",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "manifest_revision": 7,
+          "page_index": 2,
+          "entries": [],
+          "removed": []
+        }
+      ],
+      "expect": {
+        "error": "manifest_sequence_error",
+        "committed": false,
+        "final_revision": 6
+      },
+      "_note": "Empty pages cost nothing to send: the first one is refused on arrival (ADR-013 Amendment A2), and N announced items allow at most N pages regardless."
+    },
+    {
+      "name": "an-empty-page-aborts-on-arrival",
+      "previous_revision": 6,
+      "events": [
+        {
+          "kind": "Begin",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "kind_field": "full",
+          "manifest_revision": 7,
+          "base_revision": null,
+          "total_entries": 2,
+          "total_removed": 0
+        },
+        {
+          "kind": "Page",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "manifest_revision": 7,
+          "page_index": 0,
+          "entries": [],
+          "removed": []
+        }
+      ],
+      "expect": {
+        "error": "manifest_sequence_error",
+        "committed": false,
+        "final_revision": 6
+      },
+      "_note": "Phase 4A P4: a page that stages nothing is never legitimate; before ADR-013 Amendment A2 this row left the sync open with no error."
+    },
+    {
+      "name": "an-empty-page-aborts-even-when-the-totals-would-still-balance",
+      "previous_revision": 6,
+      "events": [
+        {
+          "kind": "Begin",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "kind_field": "full",
+          "manifest_revision": 7,
+          "base_revision": null,
+          "total_entries": 2,
+          "total_removed": 0
+        },
+        {
+          "kind": "Page",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "manifest_revision": 7,
+          "page_index": 0,
+          "entries": [],
+          "removed": []
+        },
+        {
+          "kind": "Page",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "manifest_revision": 7,
+          "page_index": 1,
+          "entries": [
+            {
+              "content_hash": null,
+              "quick_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            {
+              "content_hash": null,
+              "quick_id": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+            }
+          ],
+          "removed": []
+        },
+        {
+          "kind": "End",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "manifest_revision": 7,
+          "page_count": 2,
+          "total_entries": 2,
+          "total_removed": 0,
+          "digest": "sha256:4fd658b270a06c60dd0c3d7b7e7f64a96add361c622a9cdedd8a602e57b70fd8"
+        }
+      ],
+      "expect": {
+        "error": "manifest_sequence_error",
+        "committed": false,
+        "final_revision": 6
+      },
+      "_note": "Phase 4A P4: before ADR-013 Amendment A2 this sequence committed revision 7 — the empty page cost a page slot and nothing else."
+    },
+    {
+      "name": "an-empty-delta-page-aborts-on-arrival",
+      "previous_revision": 6,
+      "events": [
+        {
+          "kind": "Begin",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "kind_field": "delta",
+          "manifest_revision": 7,
+          "base_revision": 6,
+          "total_entries": 1,
+          "total_removed": 1
+        },
+        {
+          "kind": "Page",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "manifest_revision": 7,
+          "page_index": 0,
+          "entries": [],
+          "removed": []
+        }
+      ],
+      "expect": {
+        "error": "manifest_sequence_error",
+        "committed": false,
+        "final_revision": 6
+      },
+      "_note": "A delta page needs an entry or a removal; neither is nothing."
+    },
+    {
+      "name": "any-page-for-an-empty-manifest-aborts",
+      "previous_revision": 6,
+      "events": [
+        {
+          "kind": "Begin",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "kind_field": "full",
+          "manifest_revision": 7,
+          "base_revision": null,
+          "total_entries": 0,
+          "total_removed": 0
+        },
+        {
+          "kind": "Page",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "manifest_revision": 7,
+          "page_index": 0,
+          "entries": [],
+          "removed": []
+        }
+      ],
+      "expect": {
+        "error": "manifest_sequence_error",
+        "committed": false,
+        "final_revision": 6
+      }
+    },
+    {
+      "name": "empty-manifest-with-no-pages-commits",
+      "previous_revision": 6,
+      "events": [
+        {
+          "kind": "Begin",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "kind_field": "full",
+          "manifest_revision": 7,
+          "base_revision": null,
+          "total_entries": 0,
+          "total_removed": 0
+        },
+        {
+          "kind": "End",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "manifest_revision": 7,
+          "page_count": 0,
+          "total_entries": 0,
+          "total_removed": 0,
+          "digest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      ],
+      "expect": {
+        "error": null,
+        "committed": true,
+        "final_revision": 7
+      },
+      "_note": "A sender with nothing sync-eligible sends no pages; that is still a complete manifest."
+    },
+    {
+      "name": "announced-total-at-the-default-limit-is-admitted",
+      "previous_revision": 6,
+      "events": [
+        {
+          "kind": "Begin",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "kind_field": "full",
+          "manifest_revision": 7,
+          "base_revision": null,
+          "total_entries": 50000,
+          "total_removed": 0
+        },
+        {
+          "kind": "Page",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "manifest_revision": 7,
+          "page_index": 0,
+          "entries": [
+            {
+              "content_hash": null,
+              "quick_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+          ],
+          "removed": []
+        }
+      ],
+      "expect": {
+        "error": null,
+        "committed": false,
+        "final_revision": 6
+      },
+      "_note": "50 000 announced entries is the documented 5 000-track library ten times over, and is accepted."
+    },
+    {
+      "name": "announced-total-over-the-default-limit-is-refused",
+      "previous_revision": 6,
+      "events": [
+        {
+          "kind": "Begin",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "kind_field": "full",
+          "manifest_revision": 7,
+          "base_revision": null,
+          "total_entries": 50001,
+          "total_removed": 0
+        },
+        {
+          "kind": "Page",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "manifest_revision": 7,
+          "page_index": 0,
+          "entries": [
+            {
+              "content_hash": null,
+              "quick_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+          ],
+          "removed": []
+        }
+      ],
+      "expect": {
+        "error": "manifest_sequence_error",
+        "committed": false,
+        "final_revision": 6
+      },
+      "_note": "BEGIN is refused (manifest_resource_limit) and nothing opens, so the page that follows is a sequence error. The previous catalogue stays."
+    },
+    {
+      "name": "announced-entries-plus-removals-over-limit-is-refused",
+      "previous_revision": 6,
+      "events": [
+        {
+          "kind": "Begin",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "kind_field": "delta",
+          "manifest_revision": 7,
+          "base_revision": 6,
+          "total_entries": 3,
+          "total_removed": 2
+        }
+      ],
+      "expect": {
+        "error": "manifest_resource_limit",
+        "committed": false,
+        "final_revision": 6
+      },
+      "limits": {
+        "max_items": 4,
+        "max_staged_bytes": 33554432
+      }
+    },
+    {
+      "name": "staged-bytes-over-limit-aborts-mid-sync",
+      "previous_revision": 6,
+      "events": [
+        {
+          "kind": "Begin",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "kind_field": "full",
+          "manifest_revision": 7,
+          "base_revision": null,
+          "total_entries": 3,
+          "total_removed": 0
+        },
+        {
+          "kind": "Page",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "manifest_revision": 7,
+          "page_index": 0,
+          "entries": [
+            {
+              "content_hash": null,
+              "quick_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "title": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+            },
+            {
+              "content_hash": null,
+              "quick_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "title": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+            }
+          ],
+          "removed": []
+        },
+        {
+          "kind": "Page",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "manifest_revision": 7,
+          "page_index": 1,
+          "entries": [
+            {
+              "content_hash": null,
+              "quick_id": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "title": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+            }
+          ],
+          "removed": []
+        }
+      ],
+      "expect": {
+        "error": "manifest_resource_limit",
+        "committed": false,
+        "final_revision": 6
+      },
+      "limits": {
+        "max_items": 50000,
+        "max_staged_bytes": 994
+      },
+      "_note": "Few entries, each carrying the largest metadata: bounded by staged bytes, not by count."
+    },
+    {
+      "name": "staged-bytes-exactly-at-limit-commits",
+      "previous_revision": 6,
+      "events": [
+        {
+          "kind": "Begin",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "kind_field": "full",
+          "manifest_revision": 7,
+          "base_revision": null,
+          "total_entries": 3,
+          "total_removed": 0
+        },
+        {
+          "kind": "Page",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "manifest_revision": 7,
+          "page_index": 0,
+          "entries": [
+            {
+              "content_hash": null,
+              "quick_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "title": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+            },
+            {
+              "content_hash": null,
+              "quick_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "title": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+            }
+          ],
+          "removed": []
+        },
+        {
+          "kind": "Page",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "manifest_revision": 7,
+          "page_index": 1,
+          "entries": [
+            {
+              "content_hash": null,
+              "quick_id": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "title": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+            }
+          ],
+          "removed": []
+        },
+        {
+          "kind": "End",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "manifest_revision": 7,
+          "page_count": 2,
+          "total_entries": 3,
+          "total_removed": 0,
+          "digest": "sha256:df74f179038877f0eae2aae0f152a2ae672f142ac829c927cf3011dbc465c31d"
+        }
+      ],
+      "expect": {
+        "error": null,
+        "committed": true,
+        "final_revision": 7
+      },
+      "limits": {
+        "max_items": 50000,
+        "max_staged_bytes": 1341
+      }
+    },
+    {
+      "name": "staged-cost-counts-utf8-bytes-not-characters",
+      "previous_revision": 6,
+      "events": [
+        {
+          "kind": "Begin",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "kind_field": "full",
+          "manifest_revision": 7,
+          "base_revision": null,
+          "total_entries": 1,
+          "total_removed": 0
+        },
+        {
+          "kind": "Page",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "manifest_revision": 7,
+          "page_index": 0,
+          "entries": [
+            {
+              "content_hash": null,
+              "quick_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "title": "ÆØÅ ü 日本 😀",
+              "artist": "Ølsen",
+              "album": "",
+              "filename": "ü.mp3",
+              "codec": "flac",
+              "work_key": "ølsen|æøå|200"
+            }
+          ],
+          "removed": []
+        }
+      ],
+      "expect": {
+        "error": "manifest_resource_limit",
+        "committed": false,
+        "final_revision": 6
+      },
+      "limits": {
+        "max_items": 50000,
+        "max_staged_bytes": 188
+      },
+      "_note": "One byte under the entry's UTF-8 cost refuses it; a UTF-16 or character count would admit it."
+    },
+    {
+      "name": "staged-cost-exactly-the-utf8-cost-is-admitted",
+      "previous_revision": 6,
+      "events": [
+        {
+          "kind": "Begin",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "kind_field": "full",
+          "manifest_revision": 7,
+          "base_revision": null,
+          "total_entries": 1,
+          "total_removed": 0
+        },
+        {
+          "kind": "Page",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "manifest_revision": 7,
+          "page_index": 0,
+          "entries": [
+            {
+              "content_hash": null,
+              "quick_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "title": "ÆØÅ ü 日本 😀",
+              "artist": "Ølsen",
+              "album": "",
+              "filename": "ü.mp3",
+              "codec": "flac",
+              "work_key": "ølsen|æøå|200"
+            }
+          ],
+          "removed": []
+        },
+        {
+          "kind": "End",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "manifest_revision": 7,
+          "page_count": 1,
+          "total_entries": 1,
+          "total_removed": 0,
+          "digest": "sha256:064ec158e4c0a6dd3083f8f15675e88143f6c73869b527b31b2caeed9ed814b3"
+        }
+      ],
+      "expect": {
+        "error": null,
+        "committed": true,
+        "final_revision": 7
+      },
+      "limits": {
+        "max_items": 50000,
+        "max_staged_bytes": 189
+      }
+    },
+    {
+      "name": "retry-after-resource-limit-commits",
+      "previous_revision": 6,
+      "events": [
+        {
+          "kind": "Begin",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "kind_field": "full",
+          "manifest_revision": 7,
+          "base_revision": null,
+          "total_entries": 1,
+          "total_removed": 0
+        },
+        {
+          "kind": "Page",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "manifest_revision": 7,
+          "page_index": 0,
+          "entries": [
+            {
+              "content_hash": null,
+              "quick_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            {
+              "content_hash": null,
+              "quick_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            }
+          ],
+          "removed": []
+        },
+        {
+          "kind": "Begin",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "kind_field": "full",
+          "manifest_revision": 7,
+          "base_revision": null,
+          "total_entries": 1,
+          "total_removed": 0
+        },
+        {
+          "kind": "Page",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "manifest_revision": 7,
+          "page_index": 0,
+          "entries": [
+            {
+              "content_hash": null,
+              "quick_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+          ],
+          "removed": []
+        },
+        {
+          "kind": "End",
+          "manifest_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+          "manifest_revision": 7,
+          "page_count": 1,
+          "total_entries": 1,
+          "total_removed": 0,
+          "digest": "sha256:064ec158e4c0a6dd3083f8f15675e88143f6c73869b527b31b2caeed9ed814b3"
+        }
+      ],
+      "expect": {
+        "error": null,
+        "committed": true,
+        "final_revision": 7
+      },
+      "_note": "An abort releases staging; a fresh BEGIN starts clean."
     }
   ]
 }

@@ -83,7 +83,10 @@ final class PairingExchange {
         // The certificate is authoritative (PROTOCOL §4.1); this field is advisory and is
         // cross-checked for the same reason HELLO's is.
         guard advertisedSpki == peerIdentitySpkiSha256 else { return .failed(code: errorCodeIdentityMismatch) }
-        peerDisplayName = displayName
+        // SEC-009: the one place a peer-chosen name enters this phone. Sanitised here, so the prompt,
+        // the stored record and any log line all see the same bounded, single-line text. It decides
+        // nothing: the certificate is the identity and the six digits are the pairing.
+        peerDisplayName = DisplayNamePolicy.sanitize(displayName)
         return .wait
     }
 

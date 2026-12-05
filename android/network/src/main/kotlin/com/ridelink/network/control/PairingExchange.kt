@@ -2,9 +2,11 @@ package com.ridelink.network.control
 
 import com.ridelink.core.model.PeerId
 import com.ridelink.core.model.SpkiHash
+import com.ridelink.core.security.DisplayNamePolicy
 import com.ridelink.core.security.PinReplacementRefusedException
 import com.ridelink.core.security.TrustedPeer
 import com.ridelink.core.security.TrustedPeerStore
+import kotlinx.coroutines.CompletableDeferred
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -48,6 +50,16 @@ class PairingExchange(
     @Volatile
     var peerDisplayName: String = ""
         private set
+
+    /**
+     * PROTOCOL §4.5's order on the wire: the initiator's `PAIR_REQUEST` before its `PAIR_CONFIRM` (STATUS §4
+     * problem 175). The prompt is on screen before `PAIR_REQUEST` is written — that write is outside the
+     * lifetime's fence (ADR-031 Amendment A1) — and the user's answer is written by another coroutine, so a
+     * fast enough confirm could take the socket's write lock first; the acceptor then settled on
+     * `PAIR_CONFIRM` and stored no name, and dropped the late `PAIR_REQUEST` as a frame with no exchange.
+     * Completed once that write has finished, either way; the acceptor writes no `PAIR_REQUEST`.
+     */
+    private val pairRequestWritten = CompletableDeferred<Unit>().apply { if (!isInitiator) complete(Unit) }
 
     private val localConfirmed = AtomicBoolean(false)
     private val remoteConfirmed = AtomicBoolean(false)
@@ -93,9 +105,20 @@ class PairingExchange(
         // The certificate is authoritative (PROTOCOL §4.1); this field is advisory and is
         // cross-checked for the same reason HELLO's is.
         if (advertisedSpki != peerIdentitySpkiSha256) return Step.Failed(ERROR_CODE_IDENTITY_MISMATCH)
-        peerDisplayName = displayName
+        // SEC-009: the one place a peer-chosen name enters this phone. Sanitised here, so the prompt,
+        // the stored record and any log line all see the same bounded, single-line text. It decides
+        // nothing: the certificate is the identity and the six digits are the pairing.
+        peerDisplayName = DisplayNamePolicy.sanitize(displayName)
         return Step.Wait
     }
+
+    /** The initiator's `PAIR_REQUEST` write has finished — written, failed, or never begun. Idempotent. */
+    fun markPairRequestWritten() {
+        pairRequestWritten.complete(Unit)
+    }
+
+    /** Returns once [markPairRequestWritten] has run (at once on the acceptor): `PAIR_CONFIRM` waits on this. */
+    suspend fun awaitPairRequestWritten() = pairRequestWritten.await()
 
     /** The user tapped confirm or reject on **this** device. */
     @Suppress("ReturnCount") // one early return per refusal reason; nesting would hide which fired

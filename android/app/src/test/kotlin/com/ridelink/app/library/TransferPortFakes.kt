@@ -16,6 +16,7 @@ import com.ridelink.network.control.ControlEvent
 import com.ridelink.network.manifest.ManifestSink
 import com.ridelink.network.transfer.BulkFetchOutcome
 import com.ridelink.network.transfer.BulkServeOutcome
+import com.ridelink.network.transfer.ChunkRefusedException
 import com.ridelink.network.transfer.ChunkSink
 import com.ridelink.network.transfer.ChunkSource
 import com.ridelink.network.transfer.TransferSink
@@ -152,9 +153,14 @@ class FakeBulkTransportPort : BulkTransportPort {
         sink: ChunkSink,
     ): BulkFetchOutcome {
         fetchCalls.add(transferId)
-        fetchPayload?.let { sink.onChunk(0L, it) }
-        fetchGate?.await()
-        return fetchOutcome
+        // Mirrors the real `BulkTransportManager.fetch`: a sink's refusal ends the transfer as a protocol
+        // error and a failed write as an I/O error (SEC-012), and nothing more is read either way.
+        val delivered =
+            runCatching { fetchPayload?.let { sink.onChunk(0L, it) } }.exceptionOrNull()?.let {
+                if (it is ChunkRefusedException) BulkFetchOutcome.PROTOCOL_ERROR else BulkFetchOutcome.IO_ERROR
+            }
+        if (delivered == null) fetchGate?.await()
+        return delivered ?: fetchOutcome
     }
 
     /**

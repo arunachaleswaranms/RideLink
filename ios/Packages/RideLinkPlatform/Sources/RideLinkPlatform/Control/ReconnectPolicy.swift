@@ -47,7 +47,7 @@ public final class ReconnectRun: Sendable {
 /// (STATUS §4 problem 125; the Android `ReconnectController` is the same rule). The ladder is not
 /// the only way a reconnect completes: the peer's own ladder can dial in, and that inbound
 /// promotion reconnects the session without this ladder's attempt ever succeeding.
-/// `connectionPromoted()` is therefore the one end of a run that is not the ladder's own — it used
+/// `connectionPromoted(refillBudget:)` is therefore the one end of a run that is not the ladder's own — it used
 /// to be a bare `reset()`, which left the ladder dialling inside the live session with a freshly
 /// zeroed budget, exhausting 120 s later into a connected session and leaving the *next* link loss
 /// with no budget at all. Every write the loop makes — the budget, the attempt counter,
@@ -58,7 +58,7 @@ public final class ReconnectRun: Sendable {
 /// acting on it are two steps, and a promotion can land between them. So `onExhausted` receives the
 /// deciding `ReconnectRun` and must commit it with `commitExhaustion(_:)` inside the caller's own
 /// connection-ownership critical section — the same synchronous stretch of `ControlSessionManager`'s
-/// actor in which `promote` calls `connectionPromoted()`. Exactly one of the two then ends the run.
+/// actor in which `promote` calls `connectionPromoted(refillBudget:)`. Exactly one of the two then ends the run.
 ///
 /// **A lock, not an actor** (review round 2). Those two calls must be *synchronous* from the
 /// manager's actor: an `await` into a separate actor between the ownership change and the run's end
@@ -72,7 +72,7 @@ public final class ReconnectController: @unchecked Sendable {
     private var task: Task<Void, Never>?
     /// The run that owns the budget, or nil. A run that is not this one may write nothing.
     private var currentRun: ReconnectRun?
-    /// The run whose `onAttempt` is executing right now, or nil; see `connectionPromoted()`.
+    /// The run whose `onAttempt` is executing right now, or nil; see `connectionPromoted(refillBudget:)`.
     private var attemptInFlightRun: ReconnectRun?
     private var count = 0
 
@@ -91,9 +91,11 @@ public final class ReconnectController: @unchecked Sendable {
     /// 120s budget is spent with no success, never for a run that has already ended, and must
     /// `commitExhaustion(_:)` before acting (see the type's comment).
     ///
-    /// A restart continues the budget it finds; only a promoted connection (`connectionPromoted()`)
-    /// or `reset()` refreshes it. Every production `start` follows a promotion (`RECONNECTING` is
-    /// reachable only from a connected session), so each link loss gets a full budget.
+    /// A restart continues the budget it finds; only `reset()` — or a `connectionPromoted(refillBudget:)`
+    /// asked to refill it — refreshes it. In production the refill is an authentication's
+    /// (`ControlSessionManager` calls `reset()` when a session passes the trust gate, and
+    /// `connectionPromoted(refillBudget: false)` at promotion: SEC-002, CLAUDE.md rule 30), and
+    /// `RECONNECTING` is reachable only from an authenticated session, so each link loss gets a full budget.
     ///
     /// **Must check `Task.isCancelled` explicitly** (this session's brief §9/§10). `delayMs`'s
     /// production implementation is `try? await Task.sleep(...)` — the `try?` is there so a
@@ -159,7 +161,8 @@ public final class ReconnectController: @unchecked Sendable {
 
     /// Ends `run` as exhausted if, and only if, it is still the run that owns the budget, and says
     /// whether it did. False means a promotion, a restart or a cancel ended it first, and the
-    /// exhaustion must have no effect. The spent budget is left spent: only a promotion refreshes it.
+    /// exhaustion must have no effect. The spent budget is left spent: only `reset()` (or a refilling
+    /// `connectionPromoted(refillBudget:)`) refreshes it.
     public func commitExhaustion(_ run: ReconnectRun) -> Bool {
         lock.withLock {
             guard currentRun === run else { return false }
@@ -170,19 +173,25 @@ public final class ReconnectController: @unchecked Sendable {
     }
 
     /// A connection was promoted — by this ladder's own attempt, by the peer dialling in, or by a
-    /// first dial — so whatever run is in progress is over, and the next link loss starts from a
-    /// full budget. The caller calls this in the same synchronous stretch in which it takes
-    /// ownership of the connection, so a pending exhaustion either committed before it or cannot.
+    /// first dial — so whatever run is in progress is over. With `refillBudget` the next link loss also
+    /// starts from a full budget; without it the budget stays as spent until `reset()`. The caller calls
+    /// this in the same synchronous stretch in which it takes ownership of the connection, so a pending
+    /// exhaustion either committed before it or cannot.
+    ///
+    /// `ControlSessionManager` passes `refillBudget: false`: promotion is not authentication, so a slot
+    /// taken by a pairing nobody confirms must not refill the ladder (SEC-002, CLAUDE.md rule 30); the
+    /// refill is its `reset()` when the session passes the trust gate. The argument has no default so
+    /// that no caller refills by accident.
     ///
     /// A run parked in its delay holds nothing and is cancelled. A run whose attempt is in flight is
     /// **not** cancelled: that attempt may be the very task performing this promotion (its own dial
     /// won), and cancelling it would cancel the rest of `promote`; or it may be partway through a
     /// handshake whose connection only it closes. It is retired instead — its run is no longer
     /// current — and it ends at its next ownership check without writing anything.
-    public func connectionPromoted() {
+    public func connectionPromoted(refillBudget: Bool) {
         let parked: Task<Void, Never>? = lock.withLock {
             let running = (currentRun != nil && attemptInFlightRun !== currentRun) ? task : nil
-            endRunLocked()
+            if refillBudget { endRunLocked() } else { endRunKeepingBudgetLocked() }
             return running
         }
         parked?.cancel()
@@ -198,8 +207,8 @@ public final class ReconnectController: @unchecked Sendable {
         ending?.cancel()
     }
 
-    /// Refreshes the budget. Call only with no run in progress (after `cancel()`); see
-    /// `connectionPromoted()`.
+    /// Refreshes the budget. Call only with no run in progress (after `cancel()` or a promotion); see
+    /// `connectionPromoted(refillBudget:)`.
     public func reset() {
         lock.withLock {
             attempt = 0
@@ -208,9 +217,13 @@ public final class ReconnectController: @unchecked Sendable {
     }
 
     private func endRunLocked() {
-        task = nil
-        currentRun = nil
+        endRunKeepingBudgetLocked()
         attempt = 0
         elapsedMs = 0
+    }
+
+    private func endRunKeepingBudgetLocked() {
+        task = nil
+        currentRun = nil
     }
 }

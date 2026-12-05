@@ -27,8 +27,17 @@ final class EnvelopeCodecVectorTests: XCTestCase {
                 XCTAssertEqual(bytes.count, expectedLen, "[\(name)] padded fixture must land exactly on the target length")
             }
             result = EnvelopeCodec.decode(Array(bytes))
+        } else if let nested = input.dictOpt("nested") {
+            let text = buildNestedFrame(nested)
+            switch nested.strOpt("encoding") ?? "utf-8" {
+            case "utf-8": result = EnvelopeCodec.decode(Array(text.utf8))
+            case "utf-16le": result = EnvelopeCodec.decode(Array(text.data(using: .utf16LittleEndian)!))
+            case let other:
+                XCTFail("[\(name)] unknown nested.encoding \(other)")
+                return
+            }
         } else {
-            XCTFail("[\(name)] vector input has neither body_json nor pad_to_bytes")
+            XCTFail("[\(name)] vector input has none of body_json, pad_to_bytes or nested")
             return
         }
 
@@ -72,6 +81,17 @@ final class EnvelopeCodecVectorTests: XCTestCase {
                 XCTAssertNotNil(envelope.payload[key], "[\(name)] payload.\(key) missing")
             }
         }
+    }
+
+    /// Implements the nesting recipe documented in protocol/README.md (SEC-001).
+    private func buildNestedFrame(_ nested: [String: Any]) -> String {
+        let count = nested.int("count")
+        let closeCount = nested.intOpt("close_count") ?? count
+        return nested.str("prefix")
+            + String(repeating: nested.str("open"), count: count)
+            + nested.str("inner")
+            + String(repeating: nested.str("close"), count: closeCount)
+            + nested.str("suffix")
     }
 
     /// Implements the padding recipe documented in protocol/README.md.

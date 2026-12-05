@@ -23,16 +23,12 @@ import kotlin.test.assertTrue
  */
 class ControlListenerAcceptTimeoutTest {
     /**
-     * `acceptOne` for a listener with no TLS. Calling `accept()` is `acceptOne`'s own job — that is
-     * the seam `acceptWithin` sets `soTimeout` around — so this does exactly that and nothing else.
-     * No test here ever lets a connection arrive, so `accept()` always throws and the `error` below
-     * is genuinely unreachable.
+     * A listener with no TLS. Since ADR-030 §1 the listener runs the blocking `accept()` on its own
+     * loop and `acceptWithin` bounds the handoff, not the socket — so no test here ever lets a
+     * connection arrive, and the upgrade below is genuinely unreachable.
      */
     private fun listener(server: ServerSocket): ControlListener =
-        ControlListener(server) { s ->
-            s.accept()
-            error("unreachable: no test in this class ever dials the listener")
-        }
+        ControlListener(server) { error("unreachable: no test in this class ever dials the listener") }
 
     @Test
     fun `acceptWithin gives up once its bound expires instead of parking forever`() =

@@ -126,3 +126,118 @@ validated by the per-frame JSON decode. `quick_id` is always present, so entries
 | Rely on `MANIFEST_DELTA` alone | Only works after a successful first full sync, which is the exact case that was broken. And a large library edit overflows a delta too |
 | Buffer and reorder out-of-order pages | Adds a reassembly buffer and its edge cases to defend against something that cannot happen on TCP unless something is already wrong |
 | Digest over canonical JSON of each entry | Requires two independent implementations to agree on key order, number formatting and escaping. A cross-platform mismatch factory for no extra detection power |
+
+## Amendment A1 — 29 November 2026 — staging is bounded as it fills, and an open synchronisation expires (SEC-012)
+
+This ADR made a manifest arrive as bounded *frames*; it did not bound what a receiver *stages*. The
+announced totals were compared only at `MANIFEST_END`, so a trusted peer could announce one entry and send
+page after page — each a legal 256 KiB frame, empty pages included — and the receiver kept appending until
+memory ran out. And PROTOCOL §8.1 rule 6's 10 s deadline existed only as a `Timeout` event in the pure
+state machine: **neither coordinator ever fired it**, so a `MANIFEST_BEGIN` followed by silence held its
+staging for the rest of the session (STATUS §4 problem 150).
+
+**Decision** (PROTOCOL §8.1 rule 11, and rule 6 now enforced).
+
+1. **Announced totals are enforced incrementally.** A page is refused (`manifest_sequence_error`) the
+   moment it would stage more entries than `total_entries` or more removals than `total_removed`, or when
+   more pages have arrived than items were announced — every legitimate page carries at least one item
+   (`ManifestPaging.paginate` never emits an empty page; an empty manifest has zero pages).
+2. **Hard staging bounds** (`ManifestStagingLimits`): at most **50 000** items announced
+   (`total_entries + total_removed`), refused at `MANIFEST_BEGIN` before anything is staged; and at most
+   **32 MiB** of staged cost, where an entry costs 64 bytes plus the UTF-8 length of its eight strings and
+   a removed hash 64 plus its length — so few entries carrying the largest metadata a frame allows are
+   bounded too. Both abort with the local-only reason `manifest_resource_limit`, never sent on the wire.
+   **The values are a product decision** taken for this amendment: 50 000 is ten times the 5 000-track
+   library this ADR and REQUIREMENTS assume (the largest library measured on a phone is 3 460 tracks), and
+   a typical ~400-byte entry reaches 32 MiB only past 80 000 entries, so neither binds a real library. A
+   larger library is refused whole — the previous catalogue stays, the user sees no other phone's music —
+   rather than partially staged.
+3. **The deadline is fired.** Each coordinator arms PROTOCOL §8.1 rule 6's 10 s timer on every frame of an
+   open synchronisation and cancels it whenever the synchronisation ends (commit, abort, a new `BEGIN`, a
+   session boundary). On expiry the machine applies `Timeout` and the staging is released; a late
+   `MANIFEST_END` then finds nothing open and commits nothing.
+4. **Release on every exit.** Timeout, sender abort, sequence error, resource limit, a superseding
+   `BEGIN` and a control-link boundary all drop the staging; nothing partial is ever promoted (rule 5,
+   unchanged).
+5. **Duplicates are not refused.** Two library files with identical bytes legitimately produce two
+   entries with one `content_hash` (the generator does not deduplicate), so a duplicate is staged like any
+   entry and costs against the same bounds. A duplicate *page* was already a sequence error.
+
+Not changed: the frame cap, page sizing, the digest, the error codes on the wire, and rule 6's "retry once
+after 2 s", which no coordinator implements (a new `MANIFEST_REQUEST` follows the next authentication).
+**No wire change.** Pinned by 14 new rows of `protocol/vectors/manifest-paging-errors/` (35 in all; the 21
+existing rows unchanged) plus the file's `constants` and `entry_filler`, and by
+`SharedLibraryResourceLimitsTest` (Android) for the deadline and a 5 000-track synchronisation.
+
+## Amendment A2 — 1 December 2026 — an empty page is refused, a synchronisation has 300 s in all, staging grows in place, and what 32 MiB bounds (Phase 4A P4, SEC-012)
+
+**Context.** The Phase 4 cumulative security review found Amendment A1 sound in its bounds and incomplete in
+three places, all needing a paired peer:
+
+- **Empty pages were accepted.** A1 reasoned that "every legitimate page carries at least one item" and then
+  only capped the page *count* at the announced item count — so up to 50 000 pages that staged nothing were
+  each accepted, each re-armed rule 6, and each cost a reducer step.
+- **No synchronisation had an absolute bound.** Rule 6 bounds the gap between frames, not their number: one
+  item every 9.9 s held a 50 000-item synchronisation — and its staging — open for ≈139 h on Android. On iOS
+  the coordinator re-armed rule 6 after *any* frame while a synchronisation was open, including a
+  `MANIFEST_ABORT` naming some other manifest, which changes nothing.
+- **iOS staging was quadratic.** The coordinator applied the value-typed reducer while still holding the old
+  state in a stored property, so every `append` copied the whole staged array first. Measured on this machine
+  (release build, one process per workload): 195 full pages then 49 725 empty pages cost **39.1 s** of reducer
+  CPU and left 49 725 entries staged with the sync open; 50 000 one-entry pages cost **19.0 s**. (The review
+  measured 113.9 s for the first workload with longer metadata.)
+
+**Decision.**
+
+1. **A page must carry at least one entry or removal** (PROTOCOL §8.1 rule 11). An empty page is
+   `manifest_sequence_error` on arrival and releases the staging. A legitimate empty library is unaffected:
+   it is sent as `page_count: 0` and no pages, and still commits.
+2. **Rule 12: 300 s for the whole synchronisation**, armed by the `MANIFEST_BEGIN` that opens it and never
+   re-armed; on expiry the receiver behaves exactly as for rule 6. **Rule 6 is re-armed only by a frame that
+   advances the synchronisation** (an opening `BEGIN`, a `PAGE` that staged something). Which event moves
+   which timer is one pure, mirrored table — `ManifestSyncDeadlines.effect` (`cancel` / `opened` / `advanced` /
+   `unchanged`) — and the coordinators only own the timers. The 300 s value is derived from the protocol and
+   the supported behaviour, not tuned: a sender builds its pages before sending and sends them back to back
+   (§8.1), the largest manifest a receiver will stage is 32 MiB of staged cost, and that is ≈4.5 min even at a
+   sustained 1 Mbit/s; a 3 460-track library — the largest measured on a phone — is ≈1.2 MB of JSON.
+3. **Staging grows in place.** `ManifestSync.apply(_:to: inout ManifestSyncState)` takes the open
+   synchronisation out of the state before touching it, so the staged arrays are uniquely referenced and
+   `append` is amortised O(1). The iOS coordinator uses only that form. The value-returning form stays, as a
+   wrapper, for the shared vectors. Android's `MutableList` staging was already linear.
+4. **What the 32 MiB bounds, stated honestly.** It is an **accounting of staged metadata** — 64 bytes per item
+   plus the UTF-8 length of its strings — not a process-memory limit, and no implementation enforces one.
+   Together with the 50 000-item cap it does bound memory, within a measured factor (retained staging after
+   the last page; one process per workload; iOS release `phys_footprint` delta, JVM HotSpot 21 heap after GC):
+
+   | Staged | Accounted | iOS retained | JVM retained |
+   |---|---|---|---|
+   | 50 000 minimal entries (item cap) | 12.7 MiB | 33.6 MiB (≈2.6×) | 22.8 MiB (≈1.8×) |
+   | 7 700 entries, four 512-scalar strings each (byte cap) | 31.7 MiB | 45.3 MiB (≈1.4×) | 19.0 MiB (≈0.6×) |
+   | 3 460 typical entries (Phase 9A library) | 0.9 MiB | 3.2 MiB | 1.8 MiB |
+
+   From those coefficients the worst a peer can make one synchronisation retain is roughly 60 MiB on iOS and
+   40 MiB on the JVM — bounded, and modest beside the 3 460-track library's own footprint, but **not** 32 MiB.
+   ART lays strings out differently from HotSpot, so the Android figure is a proxy until measured on a device.
+   The limits and the cost model are **unchanged**: a model inflated to track iOS memory would put a typical
+   50 000-track library over 32 MiB and refuse the supported large-library case, and the vectors pin the
+   model as it is.
+
+**Measured after.** The same workloads: 0.006 s (the first empty page is refused and the staging released)
+and 0.007 s of reducer CPU; a legitimate 50 000-entry synchronisation with `MANIFEST_END` 0.037 s (0.131 s
+before) with peak footprint 51.5 MiB (68.7 MiB before); 3 460 entries 0.003 s either way.
+
+**Not changed.** The frame cap, page sizing, the digest, the item and byte limits, the cost model, and the
+wire. **No wire change.** The `manifest_*` error codes and rule 6's retry remain **not sent** by either
+receiver; PROTOCOL §8.1 now says so plainly, and STATUS records it as a reliability gap rather than a
+security one (nothing partial is ever promoted either way). A receiver still does not cap entries per page
+at the sender's 256: the 256 KiB frame cap already bounds one page's work, and accepting a larger page costs
+nothing the item and byte bounds do not already cover.
+
+**Pinned by** three new discriminating rows of `vectors/manifest-paging-errors/` (38 in all; under the
+previous rule one of them committed revision 7, the other two left the sync open with no error; the note of
+`empty-pages-beyond-announced-items-abort` updated, its expectation unchanged), `ManifestSyncResourceTests`
+(iOS: the deadline table, refusal releasing staging, and 50 000 one-item pages plus `END` in a stored state
+staying linear — 149 ms measured, bounded at 30 s), `ManifestSyncDeadlinesTest` (Android: the same table),
+and three new `SharedLibraryResourceLimitsTest` cases (a drip inside rule 6 cut off at 300 s; the same drip
+ending before 300 s still commits; an empty page ending the synchronisation). The iOS coordinator's wiring
+has no test bundle to run in (STATUS §4); its decisions are the tested table.

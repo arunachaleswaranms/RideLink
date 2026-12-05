@@ -87,6 +87,17 @@
       }
     },
     {
+      "name": "request-content-hash-fullwidth-rejected",
+      "type": "TRANSFER_REQUEST",
+      "payload": {
+        "content_hash": "sha256:1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1ｆ",
+        "transfer_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C"
+      },
+      "expect": {
+        "rejected": "MALFORMED_CONTENT_HASH"
+      }
+    },
+    {
       "name": "request-content-hash-truncated",
       "type": "TRANSFER_REQUEST",
       "payload": {
@@ -340,6 +351,21 @@
         "chunk_count": 153,
         "bulk_port": 51000,
         "bulk_token": "A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1"
+      },
+      "expect": {
+        "rejected": "MALFORMED_BULK_TOKEN"
+      }
+    },
+    {
+      "name": "offer-bulk-token-fullwidth-rejected",
+      "type": "TRANSFER_OFFER",
+      "payload": {
+        "transfer_id": "01J9Z4M3RT8V2W5X7Y9Z1A3B5C",
+        "size_bytes": 10000000,
+        "chunk_size": 65536,
+        "chunk_count": 153,
+        "bulk_port": 51000,
+        "bulk_token": "ａ１ａ１ａ１ａ１ａ１ａ１ａ１ａ１ａ１ａ１ａ１ａ１ａ１ａ１ａ１ａ１ａ１ａ１ａ１ａ１ａ１ａ１ａ１ａ１ａ１ａ１ａ１ａ１ａ１ａ１ａ１ａ１"
       },
       "expect": {
         "rejected": "MALFORMED_BULK_TOKEN"

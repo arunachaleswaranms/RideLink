@@ -2,6 +2,7 @@ package com.ridelink.data.trustedpeers
 
 import com.ridelink.core.model.PeerId
 import com.ridelink.core.model.SpkiHash
+import com.ridelink.core.security.ForgetOutcome
 import com.ridelink.core.security.PinReplacementRefusedException
 import com.ridelink.core.security.TrustedPeer
 import org.junit.jupiter.api.Test
@@ -9,6 +10,7 @@ import org.junit.jupiter.api.io.TempDir
 import java.io.File
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -165,5 +167,113 @@ class TrustedPeerPersistenceTest {
         val regenerated = LocalPeerIdStore(file).loadOrCreate()
         assertTrue(Regex("^[0-9a-f]{16}$").matches(regenerated.value))
         assertEquals(regenerated, LocalPeerIdStore(file).loadOrCreate(), "and then it is stable")
+    }
+
+    // ---- SEC-007: revocation ----------------------------------------------------------------------
+
+    private val carol = PeerId("cccccccccccccccc")
+    private val carolSpki = SpkiHash("sha256:" + "33".repeat(32))
+
+    @Test
+    fun `forgetting one phone keeps every other paired phone, across a restart`() {
+        val store = store()
+        store.remember(peer())
+        store.remember(peer(peerId = carol, spki = carolSpki))
+
+        assertEquals(ForgetOutcome.FORGOTTEN, store.forget(alice))
+
+        assertNull(store.byPeerId(alice))
+        val reloaded = store()
+        assertNull(reloaded.byPeerId(alice), "a forgotten pin must not come back after a restart")
+        assertEquals(carolSpki, assertNotNull(reloaded.byPeerId(carol)).identitySpkiSha256, "the other record is untouched")
+    }
+
+    @Test
+    fun `forgetting the last phone leaves an empty store, which is first-meeting behaviour`() {
+        val store = store()
+        store.remember(peer())
+        assertEquals(ForgetOutcome.FORGOTTEN, store.forget(alice))
+        assertTrue(store.all().isEmpty())
+        assertTrue(store().all().isEmpty())
+        assertEquals(ForgetOutcome.NOT_STORED, store.forget(alice), "a second forget has nothing to do")
+    }
+
+    @Test
+    fun `a forget that cannot be written is reported, revokes for this process, and succeeds on retry`() {
+        val store = store()
+        store.remember(peer())
+        store.remember(peer(peerId = carol, spki = carolSpki))
+
+        assertTrue(directory.setWritable(false), "test setup: make the store's directory read-only")
+        try {
+            assertEquals(ForgetOutcome.NOT_PERSISTED, store.forget(alice), "a failed write must never read as success")
+            assertNull(store.byPeerId(alice), "revoked for this process regardless of the file")
+            assertNotNull(store().byPeerId(alice), "honestly: the file still names it, so a restart would trust it")
+        } finally {
+            directory.setWritable(true)
+        }
+
+        assertEquals(ForgetOutcome.FORGOTTEN, store.forget(alice), "the retry writes even though memory already forgot it")
+        assertNull(store().byPeerId(alice))
+        assertNotNull(store().byPeerId(carol))
+    }
+
+    @Test
+    fun `a refresh never brings a forgotten pin back`() {
+        val store = store()
+        store.remember(peer(lastSeen = 100))
+        assertTrue(store.touch(alice, aliceSpki, 200), "a live record is refreshed")
+        assertEquals(200, assertNotNull(store.byPeerId(alice)).lastSeenAtEpochSeconds)
+
+        store.forget(alice)
+        // A PairingSucceeded or reconnect callback that was already queued when the user tapped Forget.
+        assertFalse(store.touch(alice, aliceSpki, 300))
+        assertNull(store.byPeerId(alice))
+        assertNull(store().byPeerId(alice))
+    }
+
+    @Test
+    fun `a refresh for a different key changes nothing`() {
+        val store = store()
+        store.remember(peer(lastSeen = 100))
+        assertFalse(store.touch(alice, otherSpki, 999))
+        assertEquals(100, assertNotNull(store.byPeerId(alice)).lastSeenAtEpochSeconds)
+        assertEquals(aliceSpki, assertNotNull(store.byPeerId(alice)).identitySpkiSha256, "touch is never a pin replacement")
+    }
+
+    @Test
+    fun `after a forget the same peer id may pair again with a new key, which is the recovery path`() {
+        val store = store()
+        store.remember(peer())
+        assertFailsWith<PinReplacementRefusedException> { store.remember(peer(spki = otherSpki)) }
+        assertEquals(ForgetOutcome.FORGOTTEN, store.forget(alice))
+        store.remember(peer(spki = otherSpki))
+        assertEquals(otherSpki, assertNotNull(store().byPeerId(alice)).identitySpkiSha256)
+    }
+
+    // ---- SEC-009: a stored name is shown by the same rule as a fresh one ---------------------------
+
+    @Test
+    fun `a display name stored before SEC-009 is sanitised when read`() {
+        val file = File(directory, "trusted_peers.json")
+        // JSON escapes, as a file written before SEC-009 would hold them.
+        val hostile = "\\u202eenohP\\nVerified \\u200b" + "x".repeat(200)
+        file.writeText(
+            """
+            [{"peerId":"${alice.value}","identitySpkiSha256":"${aliceSpki.value}","displayName":"$hostile",
+              "pairedAtEpochSeconds":1,"lastSeenAtEpochSeconds":2}]
+            """.trimIndent(),
+        )
+        val name = assertNotNull(FileTrustedPeerStore(file).byPeerId(alice)).displayName
+        assertFalse(name.any { it == '\n' || it == '\u202e' || it == '\u200b' }, "controls survived: $name")
+        assertTrue(name.codePointCount(0, name.length) <= 64)
+        assertTrue(name.startsWith("enohP Verified "), name)
+    }
+
+    @Test
+    fun `a display name is sanitised before it is written`() {
+        val store = store()
+        store.remember(TrustedPeer(alice, aliceSpki, "Line one\nLine two\u2066", 50, 100))
+        assertEquals("Line one Line two", assertNotNull(store().byPeerId(alice)).displayName)
     }
 }

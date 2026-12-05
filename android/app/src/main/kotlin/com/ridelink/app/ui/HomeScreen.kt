@@ -18,6 +18,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
@@ -29,6 +32,7 @@ import com.ridelink.app.music.MusicCoordinator
 import com.ridelink.app.resync.ResyncCoordinator
 import com.ridelink.app.session.SessionCoordinator
 import com.ridelink.app.sync.SyncPlaybackCoordinator
+import com.ridelink.core.security.TrustedPeer
 import com.ridelink.core.sessionfsm.SessionStatus
 
 /**
@@ -57,7 +61,12 @@ internal fun HomeContent(
     val diagnostics by coordinator.controlDiagnostics.collectAsState()
     val pairingPrompt by coordinator.pairingPrompt.collectAsState()
     val securityAlert by coordinator.securityAlert.collectAsState()
+    val hasTrustedPeer by coordinator.hasTrustedPeer.collectAsState()
+    val pairingModeOpen by coordinator.pairingModeOpen.collectAsState()
     val pairedPhones by coordinator.trustedPeerList.collectAsState()
+    // SEC-007: a forget that did not reach storage stays on screen with its retry, even when it removed the last
+    // listed phone (ADR-012 Amendment A10).
+    var unsavedForget by remember { mutableStateOf<TrustedPeer?>(null) }
     val voice by coordinator.voiceDiagnostics.collectAsState()
     val coexistence by coordinator.coexistenceDiagnostics.collectAsState()
     val policy by coordinator.intercomPolicy.collectAsState()
@@ -91,6 +100,13 @@ internal fun HomeContent(
             }
         }
 
+        if (showsPairNewPhone(state.status, hasTrustedPeer, pairingPrompt != null)) {
+            PairNewPhoneCard(
+                open = pairingModeOpen,
+                onOpen = { coordinator.setPairingMode(open = true) },
+                onCancel = { coordinator.setPairingMode(open = false) },
+            )
+        }
         securityAlert?.let { code -> SecurityAlertCard(code = code, onDismiss = coordinator::dismissSecurityAlert) }
         pairingPrompt?.let { prompt -> PairingCard(prompt = prompt, onDecision = coordinator::confirmPairing) }
 
@@ -145,9 +161,16 @@ internal fun HomeContent(
             }
         }
 
-        if (pairedPhones.isNotEmpty()) {
+        // STATUS §4 problem 126 / SEC-007: the explicit, confirmed way to revoke a trusted phone, offered in IDLE.
+        if (pairedPhones.isNotEmpty() || unsavedForget != null) {
             HomeSection("Paired phones") {
-                PairedPhonesSection(peers = pairedPhones, status = state.status, onForget = coordinator::forgetPeer)
+                PairedPhonesSection(
+                    peers = pairedPhones,
+                    status = state.status,
+                    unsaved = unsavedForget,
+                    onUnsavedChange = { unsavedForget = it },
+                    onForget = coordinator::forgetPeer,
+                )
             }
         }
 

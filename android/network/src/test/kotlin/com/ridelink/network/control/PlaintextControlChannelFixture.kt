@@ -36,11 +36,9 @@ class PlaintextControlChannelFixture(
             val server = ServerSocket()
             server.reuseAddress = true
             server.bind(InetSocketAddress(0))
-            ControlListener(server) { accept(it) }
+            // The listener accepts TCP itself (ADR-030 §1); there is no handshake to run here.
+            ControlListener(server, ioDispatcher) { raw -> wrap(raw, isInitiator = false) }
         }
-
-    private suspend fun accept(server: ServerSocket): ControlSocket =
-        withContext(ioDispatcher) { wrap(server.accept(), isInitiator = false) }
 
     override suspend fun connect(
         host: String,

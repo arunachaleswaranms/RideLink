@@ -107,6 +107,8 @@ fun rawEnvelope(
 class FakeVoiceEngine : VoiceEngine {
     val calls = CopyOnWriteArrayList<String>()
     var startResult: Result<Unit> = Result.success(Unit)
+
+    @Volatile
     var muted: Boolean? = null
     private var sink: ((VoiceEngineEvent) -> Unit)? = null
 

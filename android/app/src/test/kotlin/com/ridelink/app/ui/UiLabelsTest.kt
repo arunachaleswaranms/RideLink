@@ -69,7 +69,12 @@ class UiLabelsTest {
         assertTrue(confirmation.contains("identity"), "it says the identity is kept")
         assertFalse(confirmation.contains("peer", ignoreCase = true))
         assertEquals(null, forgetPeerResultLabel(ForgetPeerResult.FORGOTTEN))
-        assertTrue(forgetPeerResultLabel(ForgetPeerResult.FAILED)!!.contains("still trusted"))
+        // SEC-007 / ADR-012 Amendment A10: a forget storage did not follow is never worded as done, says the phone may
+        // return after a restart, and offers the retry. (Before the security integration this was FAILED, "still trusted".)
+        val unsaved = forgetPeerResultLabel(ForgetPeerResult.NOT_PERSISTED)!!
+        assertTrue(unsaved.contains("could not save") && unsaved.contains("after RideLink restarts") && unsaved.contains("Try again"))
+        assertFalse(unsaved.contains("forgotten", ignoreCase = true), "never reported as done")
+        assertTrue(forgetPeerResultLabel(ForgetPeerResult.NOT_STORED)!!.contains("already forgotten"))
         assertTrue(securityAlertExplanation("pin_mismatch").contains("Paired phones"))
     }
 }

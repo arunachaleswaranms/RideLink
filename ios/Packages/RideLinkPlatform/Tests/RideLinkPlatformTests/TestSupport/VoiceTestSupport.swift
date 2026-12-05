@@ -104,6 +104,21 @@ actor FakeVoiceEngine: VoiceEngine {
 
     func mutedState() -> Bool? { muted }
 
+    /// STATUS §4 problem 168's seam: the next `setMicrophoneMuted(value)` parks inside the engine call — so the
+    /// controller's writer holds the track-write lock — until `openMuteGate()`. One-shot.
+    private var muteGateValue: Bool?
+    private var muteGateParked: CheckedContinuation<Void, Never>?
+
+    func armMuteGate(on value: Bool) { muteGateValue = value }
+
+    func isParkedOnMute() -> Bool { muteGateParked != nil }
+
+    func openMuteGate() {
+        muteGateValue = nil
+        muteGateParked?.resume()
+        muteGateParked = nil
+    }
+
     func setStartResult(_ result: Result<Void, VoiceEngineError>) { startResult = result }
 
     func setEventSink(_ sink: @escaping @Sendable (VoiceEngineEvent) -> Void) async { self.sink = sink }
@@ -146,6 +161,10 @@ actor FakeVoiceEngine: VoiceEngine {
     }
 
     func setMicrophoneMuted(_ muted: Bool) async {
+        if let gated = muteGateValue, gated == muted {
+            muteGateValue = nil
+            await withCheckedContinuation { muteGateParked = $0 }
+        }
         self.muted = muted
         calls.append("setMicrophoneMuted(\(muted))")
     }

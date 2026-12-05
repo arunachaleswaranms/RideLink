@@ -5,8 +5,10 @@ package com.ridelink.app.music
  *
  * **This exists so there is exactly one command path, not two** (this phase's brief §39). Both the
  * in-app controls and the ADR-022 `MediaSession` (via `MusicSessionPlayer`, a `ForwardingPlayer`)
- * already funnel every play/pause/seek/next/previous into [MusicCoordinator]; a lock-screen tap and
- * an in-app tap are the same call. Rather than adding a second, synchronisation-aware path beside
+ * funnel every play/pause/seek/next/previous into [MusicCoordinator]; a lock-screen tap and an in-app
+ * tap are the same call. Since ADR-022 Amendment A2 (SEC-010) that includes the session's Stop (a
+ * pause), fast-forward/rewind and seek-to-default (seeks) and `setPlayWhenReady`, and every other
+ * external `Player` mutation is refused rather than reaching the player. Rather than adding a second, synchronisation-aware path beside
  * it, [MusicCoordinator] asks this gate first — so a lock-screen *pause* during a synchronised ride
  * becomes a leader-ordered `PAUSE` on both phones, and cannot silently mutate one.
  *

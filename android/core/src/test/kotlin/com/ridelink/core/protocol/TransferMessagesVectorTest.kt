@@ -40,7 +40,7 @@ class TransferMessagesVectorTest {
             }
             checked += 1
         }
-        assertEquals(44, checked, "expected 44 rows")
+        assertEquals(46, checked, "expected 46 rows")
     }
 
     @Suppress("CyclomaticComplexMethod")

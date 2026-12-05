@@ -166,7 +166,22 @@ public final class SharedLibraryCoordinator {
     /// entry is never evicted out from under the player.
     private let activeCacheHash: @MainActor () -> ContentHash?
 
+    /// Applied **in place** (`ManifestSync.apply(event, to: &syncState)`), never by value: the value form
+    /// copies the whole staged catalogue on every page while this property still holds the old state
+    /// (Phase 4A P4 — 113.9 s of CPU for one hostile synchronisation).
     private var syncState = ManifestSyncState(liveRevision: 0)
+    /// SEC-012: PROTOCOL §8.1 rule 6's deadline, which `ManifestSync` has always modelled (`.timeout`)
+    /// and nothing ever fired — so a peer that sent `MANIFEST_BEGIN` and went quiet held its staging for
+    /// the rest of the session. Re-armed only by a frame that advances the open synchronisation (Phase 4A
+    /// P4: an abort naming some other manifest used to re-arm it too, indefinitely); on expiry the staging
+    /// is released.
+    private var manifestDeadline: Task<Void, Never>?
+    /// Phase 4A P4: PROTOCOL §8.1 rule 12's whole-synchronisation deadline, armed once when a
+    /// synchronisation opens and never re-armed (`ManifestSyncDeadlines`).
+    private var manifestSyncDeadline: Task<Void, Never>?
+    /// SEC-012: `content_hash -> size_bytes` of the manifest entry each queued download was requested
+    /// from — the size this phone agreed to receive, checked against the offer by `TransferAdmission`.
+    private var expectedSizes: [String: Int64] = [:]
     private var downloadQueue: [ContentHash] = []
     private var activeDownload: ContentHash?
     private var activeDownloadTask: Task<Void, Never>?
@@ -204,7 +219,11 @@ public final class SharedLibraryCoordinator {
     private let sessionEpoch = SessionEpoch()
 
     private static let negotiationTimeoutNs: UInt64 = 10_000_000_000
+    // PROTOCOL §8.1 rules 6 and 12's manifest deadlines are `ManifestSyncDeadlines` (RideLinkCore).
     private static let chunkSizeBytes = TransferBounds.chunkSize
+    /// No session is authenticated: no token was ever minted under this, so none validates against it.
+    /// `nonisolated` because the bulk transport reads it from its own isolation, inside the token check.
+    private nonisolated static let noLiveGeneration = Int64.min
 
     public init(
         controlSessionManager: ControlSessionManager,
@@ -213,14 +232,20 @@ public final class SharedLibraryCoordinator {
         libraryDatabaseQueue: DatabaseQueue,
         libraryIndexer: LibraryIndexer,
         monotonicNowUs: @escaping @Sendable () -> Int64,
-        activeCacheHash: @escaping @MainActor () -> ContentHash? = { nil }
+        activeCacheHash: @escaping @MainActor () -> ContentHash? = { nil },
+        onBackupExclusionFailure: @escaping @Sendable (any Error) -> Void = { _ in }
     ) {
         self.controlSessionManager = controlSessionManager
         self.bulkTransport = bulkTransport
         self.libraryRepository = libraryRepository
         self.manifestGenerator = ManifestGenerator(libraryRepository: libraryRepository)
         let root = Self.cacheRoot()
-        let storage = CacheStorage(root: root)
+        // SEC-006: a transfer's bytes reach disk only while transfer_cache/ is excluded from backup;
+        // otherwise the transfer fails as an I/O error and the failure is reported. The first
+        // attempt is made here; every transfer retries.
+        let writeGuard = DeviceLocalDirectory.writeGuard(for: root, onFailure: onBackupExclusionFailure)
+        _ = try? writeGuard()
+        let storage = CacheStorage(root: root, beforeWrite: writeGuard)
         self.cacheStorage = storage
         self.cacheRepository = TransferCacheRepository(storage: storage, dbQueue: libraryDatabaseQueue)
         self.contentResolver = LocalContentResolver(
@@ -256,9 +281,8 @@ public final class SharedLibraryCoordinator {
     private static func cacheRoot() -> URL {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory())
-        let root = support.appendingPathComponent("RideLink/transfer_cache", isDirectory: true)
-        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        return root
+        // Created and excluded by the write guard in `init` (SEC-006, ARCHITECTURE §11 item 8).
+        return support.appendingPathComponent("RideLink/transfer_cache", isDirectory: true)
     }
 
     /// Combines Phase 3 local presence, the verified cache and the peer's current manifest into one
@@ -329,6 +353,7 @@ public final class SharedLibraryCoordinator {
         peerVerifiedHashes = []
         servedHashes = [:]
         syncState = ManifestSyncState(liveRevision: 0)
+        cancelManifestDeadlines()
         sessionEpoch.bump()
         let hashToClear = activeDownload
         // Amendment A4 Finding V — supersede, resume and cancel *before* `await
@@ -352,6 +377,7 @@ public final class SharedLibraryCoordinator {
         // nothing left to (mis)clear.
         bulkGate.invalidate()
         downloadQueue = []
+        expectedSizes = [:]
         activeDownload = nil
         if let hash = hashToClear {
             cacheStorage.deletePart(hash)
@@ -374,6 +400,7 @@ public final class SharedLibraryCoordinator {
         guard !isVerifiedCached(hash) else { return }
         guard !downloadQueue.contains(hash), activeDownload != hash else { return }
         downloadQueue.append(hash)
+        expectedSizes[hash.value] = entry.sizeBytes
         // No fence token exists yet (one is minted in pumpQueue when this hash is actually
         // dequeued) — a direct write is safe: nothing is "in flight" for this hash to race with,
         // since the two guards above just proved it was neither queued nor active.
@@ -390,7 +417,10 @@ public final class SharedLibraryCoordinator {
     /// dropping.
     public func cancelDownload(_ contentHash: ContentHash) {
         downloadQueue.removeAll { $0 == contentHash }
-        guard activeDownload == contentHash else { return }
+        guard activeDownload == contentHash else {
+            expectedSizes[contentHash.value] = nil
+            return
+        }
         let transferId = pendingOfferTransferId
         transferFence.supersede()
         pendingOfferContinuation?.resume(returning: nil)
@@ -470,12 +500,43 @@ public final class SharedLibraryCoordinator {
         case .request:
             return
         }
-        let (nextState, result) = ManifestSync.apply(event, to: syncState)
-        syncState = nextState
+        let result = ManifestSync.apply(event, to: &syncState)
         if case .committed(_, let entries, _) = result {
             // Atomic swap, exactly ADR-013's rule: the whole catalogue replaces the old one at once.
             remoteEntries = entries
         }
+        // SEC-012 / Phase 4A P4: an open sync is always on both deadlines; every way one ends cancels them.
+        switch ManifestSyncDeadlines.effect(of: event, result: result, syncOpen: syncState.isSyncOpen) {
+        case .cancel:
+            cancelManifestDeadlines()
+        case .opened:
+            manifestDeadline = expireManifestSync(after: ManifestSyncDeadlines.pageTimeoutMs, replacing: manifestDeadline)
+            manifestSyncDeadline = expireManifestSync(after: ManifestSyncDeadlines.syncTimeoutMs, replacing: manifestSyncDeadline)
+        case .advanced:
+            manifestDeadline = expireManifestSync(after: ManifestSyncDeadlines.pageTimeoutMs, replacing: manifestDeadline)
+        case .unchanged:
+            break
+        }
+    }
+
+    /// A timer that, unless cancelled first, aborts the open synchronisation with `.timeout` after
+    /// `delayMs` and releases its staging. Every way a synchronisation ends cancels both timers, and a
+    /// new one replaces them, so a timer that fires belongs to the synchronisation open now.
+    private func expireManifestSync(after delayMs: Int64, replacing previous: Task<Void, Never>?) -> Task<Void, Never> {
+        previous?.cancel()
+        return Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delayMs) * 1_000_000)
+            guard !Task.isCancelled, let self else { return }
+            _ = ManifestSync.apply(.timeout, to: &self.syncState)
+            self.cancelManifestDeadlines()
+        }
+    }
+
+    private func cancelManifestDeadlines() {
+        manifestDeadline?.cancel()
+        manifestDeadline = nil
+        manifestSyncDeadline?.cancel()
+        manifestSyncDeadline = nil
     }
 
     private func serveManifestRequest(sinceRevision: Int64?, maxPageBytes: Int) {
@@ -538,6 +599,19 @@ public final class SharedLibraryCoordinator {
             finishDownload(hash, DownloadState(status: .failed, error: .notFound), opToken: opToken)
             return
         }
+        // SEC-012 (ADR-023 Amendment A8): nothing reaches disk unless the offer matches the manifest
+        // entry this download was requested from and the file fits with the reserve to spare.
+        let expectedSize = expectedSizes.removeValue(forKey: hash.value)
+        let admission = TransferAdmission.decide(
+            offeredSizeBytes: offer.sizeBytes, manifestSizeBytes: expectedSize, availableBytes: cacheStorage.availableBytes()
+        )
+        guard admission == .admit else {
+            // The provider is holding a token and its bulk slot for us; tell it now rather than leave
+            // both waiting out the 30 s token deadline (PROTOCOL §8.2's existing reason).
+            _ = await controlSessionManager.transferRelay().send(.cancel(transferId: transferId, reason: "error"))
+            finishDownload(hash, DownloadState(status: .failed, error: TransferAdmission.error(for: admission)), opToken: opToken)
+            return
+        }
         guard let peerSpki = await controlSessionManager.currentPeerSpki, let peerHost = await controlSessionManager.currentPeerHost else {
             finishDownload(hash, DownloadState(status: .failed, error: .connectionLost), opToken: opToken)
             return
@@ -550,11 +624,14 @@ public final class SharedLibraryCoordinator {
         }
         let received = ReceivedCounter()
         let expectedChunkCount = (offer.sizeBytes + Int64(Self.chunkSizeBytes) - 1) / Int64(Self.chunkSizeBytes)
-        let sink = DownloadChunkSink(handle: handle, storage: cacheStorage, received: received) { [weak self] bytes in
+        let writer = DownloadChunkSink(handle: handle, storage: cacheStorage, received: received) { [weak self] bytes in
             Task { @MainActor in
                 self?.setState(hash, DownloadState(status: .transferring, bytesReceived: bytes, totalBytes: offer.sizeBytes), opToken: opToken)
             }
         }
+        // SEC-012: exactly `size_bytes` may reach the `.part`; a chunk past it is refused before it is
+        // written and the transfer ends as a protocol error.
+        let sink = ByteBudgetChunkSink(budget: TransferByteBudget(expectedBytes: offer.sizeBytes), delegate: writer)
         let outcome: BulkFetchOutcome
         if let port = UInt16(exactly: offer.bulkPort) {
             outcome = await bulkTransport.fetch(
@@ -814,7 +891,10 @@ public final class SharedLibraryCoordinator {
         let manager = controlSessionManager
         _ = await bulkTransport.serve(
             transferId: transferId, expectedPeerSpki: peerSpki,
-            currentGeneration: { await manager.currentAuthGeneration },
+            // ADR-031 §1: the *live* generation, so a token stops authorising anything the instant its
+            // session's authority is retired — End Session included, which leaves `currentAuthGeneration`
+            // unchanged. Nil between sessions never matches a minted token.
+            currentGeneration: { manager.liveAuthenticatedGeneration() ?? Self.noLiveGeneration },
             expectedChunkCount: Int64(chunkCount), source: source
         )
         try? handle.close()
@@ -896,8 +976,11 @@ private struct DownloadChunkSink: ChunkSink {
     let received: ReceivedCounter
     let onProgress: @Sendable (Int64) -> Void
 
-    func onChunk(index: Int64, bytes: [UInt8]) async {
-        try? storage.appendChunk(handle, bytes: Data(bytes))
+    /// Throws when the write fails — a full disk included — so `TransferManager.fetch` stops reading
+    /// at once and the `.part` is deleted (SEC-012). It used to swallow the failure and keep reading
+    /// the rest of the file into a write that could not succeed.
+    func onChunk(index: Int64, bytes: [UInt8]) async throws {
+        try storage.appendChunk(handle, bytes: Data(bytes))
         onProgress(received.add(Int64(bytes.count)))
     }
 }

@@ -75,6 +75,16 @@ class IntercomCommandMailbox {
         return null
     }
 
+    /**
+     * Every held input, in exactly the order [poll] would return them, without removing any.
+     *
+     * STATUS §4 problem 164 (ADR-021 Amendment A10): folding these over the gate's applied state gives the
+     * gate as it will stand once the consumer has drained this mailbox — which is what lets a *producer* of
+     * a stop (a PTT release, a Mute) silence the outbound track at once, without waiting for a consumer that
+     * may be parked in a network write. Read-only, so it cannot change what [poll] returns or the bound.
+     */
+    fun pending(): List<IntercomInput> = IntercomCommandKind.entries.mapNotNull { slots[it] }
+
     fun isEmpty(): Boolean = slots.isEmpty()
 
     val size: Int get() = slots.size

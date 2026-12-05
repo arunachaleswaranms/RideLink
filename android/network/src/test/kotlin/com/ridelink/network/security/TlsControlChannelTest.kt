@@ -71,8 +71,6 @@ class TlsControlChannelTest {
     ) = LocalHandshakeIdentity(
         displayName = name,
         platform = "android",
-        osVersion = "test",
-        appVersion = "0.1.0",
         connTiebreak = ConnTiebreak("0".repeat(32)),
         identitySpkiSha256 = identity.identity.identitySpkiSha256,
     )

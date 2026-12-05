@@ -278,7 +278,11 @@ class RetiredSessionProvenanceTest {
             sut.boundaryToSecondSession()
             val live = assertNotNull(sut.manager.currentReadBinding())
 
-            sut.manager.handleFrame(live, pong(ABSURD_RTT_US))
+            // ADR-031 §3: a PONG counts only when it answers a PING this side issued on this connection,
+            // so the PING is issued through production's own ledger — with a t1 far enough in the past
+            // that the round trip it measures is unmistakably this one.
+            val t1 = sut.manager.keepalive.issueForTest(MONOTONIC() - ABSURD_RTT_US)
+            sut.manager.handleFrame(live, pongAnswering(t1))
 
             assertEquals(0, sut.manager.retiredConnectionFrames, "nothing was refused")
             // `t4` is production's own `monotonicNowUs()`, so the recorded round trip is
@@ -510,9 +514,12 @@ class RetiredSessionProvenanceTest {
      * exactly `t4 - t1` and `isPlausibleClockSample` accepts it — a real peer with a slow link
      * produces precisely this shape.
      */
-    private fun pong(rttUs: Long) =
+    private fun pong(rttUs: Long) = pongAnswering(MONOTONIC() - rttUs)
+
+    /** A §6-valid `PONG` echoing [t1], with equal `t2`/`t3` so its rtt is exactly `t4 - t1`. */
+    private fun pongAnswering(t1: Long) =
         frame("PONG") {
-            put("t1_mono_us", MONOTONIC() - rttUs)
+            put("t1_mono_us", t1)
             put("t2_mono_us", 1_000L)
             put("t3_mono_us", 1_000L)
         }

@@ -81,22 +81,10 @@ final class InboundHandshakeFailureTests: XCTestCase {
         close(try connectedSocket(port: port))
     }
 
+    /// From `::1`, not the real peer's `127.0.0.1`: since ADR-030 §1 a listener holds at most two
+    /// pending handshakes per address, so junk from the peer's *own* address, an instant before it
+    /// dials, could legitimately fill that quota — the threat modelled here is another host.
     private static func connectedSocket(port: UInt16) throws -> Int32 {
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { throw POSIXError(.EIO) }
-        var address = sockaddr_in()
-        address.sin_family = sa_family_t(AF_INET)
-        address.sin_port = port.bigEndian
-        address.sin_addr.s_addr = inet_addr("127.0.0.1")
-        let result = withUnsafePointer(to: &address) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        guard result == 0 else {
-            close(fd)
-            throw POSIXError(.ECONNREFUSED)
-        }
-        return fd
+        try HostileHosts.silentTcp(port: port)
     }
 }

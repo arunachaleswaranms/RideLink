@@ -60,7 +60,8 @@ class MusicCoordinator(
     private val scope: CoroutineScope,
     private val monotonicNowUs: () -> Long,
     private val nextQueueItemId: () -> String,
-) : MusicCoexistencePort {
+) : MusicCoexistencePort,
+    ExternalTransport {
     /** The one Phase 6 owner receives player state and playback intent through this narrow seam. */
     override var coexistenceEvents: CoexistenceEventSink? = null
 
@@ -304,12 +305,12 @@ class MusicCoordinator(
 
     fun clearQueue(): Boolean = edit(LocalQueueAction.Clear)
 
-    fun next() {
+    override fun next() {
         if (syncGate?.interceptNext() == true) return
         dispatch(LocalQueueAction.Next)
     }
 
-    fun previous() {
+    override fun previous() {
         if (syncGate?.interceptPrevious() == true) return
         dispatch(LocalQueueAction.Previous)
     }
@@ -321,21 +322,21 @@ class MusicCoordinator(
      * [syncGate]); otherwise the local queue decides: with tracks queued and nothing selected it
      * starts the first one, and otherwise resumes the player (Phase 9A.5 §11, [LocalQueueAction.Play]).
      */
-    fun play() {
+    override fun play() {
         _lastMusicStartRefusal.value = null
         coexistenceEvents?.onPlaybackIntent(playing = true)
         if (syncGate?.interceptPlay() == true) return
         dispatch(LocalQueueAction.Play)
     }
 
-    fun pause() {
+    override fun pause() {
         coexistenceEvents?.onPlaybackIntent(playing = false)
         if (syncGate?.interceptPause() == true) return
         val admission = LocalQueueEdits.admit(syncGate) ?: return
         localEffects.pause(admission)
     }
 
-    fun seek(positionMs: Long) {
+    override fun seek(positionMs: Long) {
         if (syncGate?.interceptSeek(positionMs) == true) return
         val admission = LocalQueueEdits.admit(syncGate) ?: return
         localEffects.seek(positionMs, admission)

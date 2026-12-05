@@ -26,8 +26,6 @@ final class TlsControlChannelTests: XCTestCase {
         LocalHandshakeIdentity(
             displayName: name,
             platform: "ios",
-            osVersion: "test",
-            appVersion: "0.1.0",
             connTiebreak: ConnTiebreakGenerator.generate(),
             identitySpkiSha256: identity.identitySpkiSha256
         )
@@ -41,7 +39,7 @@ final class TlsControlChannelTests: XCTestCase {
     ) async throws {
         let listener = try await TestTlsSupport.channel(serverIdentity).bind()
         defer { listener.close() }
-        async let accepted = listener.accept()
+        async let accepted = listener.accept(timeoutMs: 10_000) // bounded: Phase 4A N3
         let client = try await TestTlsSupport.channel(clientIdentity).connect(host: "127.0.0.1", port: listener.localPort)
         let server = try await accepted
         defer { server.close(); client.close() }
@@ -202,7 +200,7 @@ final class TlsControlChannelTests: XCTestCase {
             // The initiator advertises somebody else's SPKI while presenting its own certificate.
             // PROTOCOL §4.1: trust never derives from a field a peer can choose.
             let lying = LocalHandshakeIdentity(
-                displayName: "Liar", platform: "ios", osVersion: "test", appVersion: "0.1.0",
+                displayName: "Liar", platform: "ios",
                 connTiebreak: ConnTiebreakGenerator.generate(), identitySpkiSha256: alice.identitySpkiSha256)
             async let clientOutcome = ControlHandshake.performAsInitiator(
                 socket: client, localPeerId: Self.bobPeerId, seqCounter: SeqCounter(), monotonicNowUs: { 0 },

@@ -26,6 +26,7 @@ CONTROL_EVENTS = [
     {"kind": "PairingSucceeded"},
     {"kind": "PairingFailed"},
     {"kind": "HandshakeRefused"},
+    {"kind": "UnsolicitedHandshakeRefused"},
     {"kind": "LinkLost", "reason": "NETWORK"},
     {"kind": "LinkLost", "reason": "BYE"},
     {"kind": "LinkLost", "reason": "DUPLICATE_CONNECTION"},
@@ -58,7 +59,12 @@ def session_event(control_event, status):
     if kind == "PairingRequired":
         return None
 
-    # A pairing that ended without a pin, and a refused handshake, both leave PAIRING.
+    # ADR-012 Amendment A3: a refused connection that merely reached this phone is something any
+    # host can cause, so it never moves the session, in any status.
+    if kind == "UnsolicitedHandshakeRefused":
+        return None
+
+    # A pairing that ended without a pin, and this phone's own refused dial, both leave PAIRING.
     if kind in ("PairingFailed", "HandshakeRefused"):
         return {"kind": "PairingRejectedOrTimeout"} if status == "PAIRING" else None
 

@@ -17,7 +17,7 @@ import kotlin.test.assertTrue
 import com.ridelink.core.sessionfsm.LinkLossReason as FsmLinkLossReason
 
 /**
- * Runs `protocol/vectors/session-gate/gate_vectors.json` — the complete 120-row trust-gate table —
+ * Runs `protocol/vectors/session-gate/gate_vectors.json` — the complete 130-row trust-gate table —
  * against [SessionGate].
  *
  * The mirror is `RideLinkPlatformTests.SessionGateVectorTests`, running the **same file**. A gate
@@ -42,7 +42,7 @@ class SessionGateVectorTest {
             assertEquals(expected(row), actual, "vector $name")
             checked += 1
         }
-        assertEquals(120, checked, "the table is the complete cross-product; a shrunken file is a bug")
+        assertEquals(130, checked, "the table is the complete cross-product; a shrunken file is a bug")
     }
 
     @Test
@@ -69,6 +69,7 @@ class SessionGateVectorTest {
             "PairingSucceeded" -> ControlEvent.PairingSucceeded(PEER)
             "PairingFailed" -> ControlEvent.PairingFailed(ERROR_CODE_PAIRING_REJECTED)
             "HandshakeRefused" -> ControlEvent.HandshakeRefused(ERROR_CODE_PIN_MISMATCH)
+            "UnsolicitedHandshakeRefused" -> ControlEvent.UnsolicitedHandshakeRefused(ERROR_CODE_PIN_MISMATCH)
             "LinkLost" -> ControlEvent.LinkLost(LinkLossReason.valueOf(spec.string("reason")))
             "DuplicateConnectionClosed" -> ControlEvent.DuplicateConnectionClosed
             "ReconnectBudgetExhausted" -> ControlEvent.ReconnectBudgetExhausted

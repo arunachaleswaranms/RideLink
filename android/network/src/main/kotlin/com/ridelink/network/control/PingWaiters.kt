@@ -13,8 +13,9 @@ import java.util.concurrent.ConcurrentHashMap
  * Extracted from [ControlSessionManager] without a change in behaviour (PR #27 review: the class had
  * crossed detekt's `LargeClass` bound, and the repository's rule is to extract a cohesive piece rather
  * than raise the bound). It is the Android counterpart of iOS's `PingRequestRegistry`. Who may answer
- * a waiter is still decided where the `PONG` is admitted — the read loop's connection binding and
- * [ControlSessionManager]'s plausibility guard — before [complete] is ever called.
+ * a waiter is still decided where the `PONG` is admitted — the read loop's connection binding, then
+ * [ControlKeepalive.onPong]'s plausibility guard and `PingLedger` correlation (ADR-031 §3) — before
+ * [complete] is ever called. [ControlKeepalive] owns the one instance per manager.
  */
 internal class PingWaiters {
     private val pending = ConcurrentHashMap<Long, CompletableDeferred<ClockSync.Sample>>()
@@ -37,14 +38,28 @@ internal class PingWaiters {
      * timeout (`BlockingWriteSemanticsTest`), so a caller that must decide on time — the keepalive —
      * does not wait for this to return before deciding.
      */
-    @Suppress("TooGenericExceptionCaught")
     suspend fun awaitRoundTrip(
         t1: Long,
         timeoutMs: Long,
         write: suspend () -> Unit,
+    ): ClockSync.Sample = awaitRegistered(t1, register(t1), timeoutMs, write)
+
+    /**
+     * The first half of [awaitRoundTrip], for a caller that must register the waiter inside its own critical
+     * section: [ControlKeepalive] issues `t1`, proves the connection is still the one it serves and registers
+     * here under one monitor, so a boundary's [failAll] can never run between the proof and the registration
+     * and miss the waiter (STATUS §4 problem 167). Nothing suspends here.
+     */
+    fun register(t1: Long): CompletableDeferred<ClockSync.Sample> = CompletableDeferred<ClockSync.Sample>().also { pending[t1] = it }
+
+    /** The second half of [awaitRoundTrip]: [deferred] must be the one [register] returned for [t1]. */
+    @Suppress("TooGenericExceptionCaught")
+    suspend fun awaitRegistered(
+        t1: Long,
+        deferred: CompletableDeferred<ClockSync.Sample>,
+        timeoutMs: Long,
+        write: suspend () -> Unit,
     ): ClockSync.Sample {
-        val deferred = CompletableDeferred<ClockSync.Sample>()
-        pending[t1] = deferred
         try {
             return withTimeout(timeoutMs) {
                 write()

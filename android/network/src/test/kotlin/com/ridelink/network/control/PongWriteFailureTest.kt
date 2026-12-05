@@ -6,17 +6,21 @@ import com.ridelink.core.sessionfsm.SessionStatus
 import com.ridelink.network.voice.rawEnvelope
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.put
 import java.io.DataOutputStream
 import java.io.IOException
 import java.io.OutputStream
+import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -37,9 +41,12 @@ import kotlin.test.assertTrue
  * peer app's sockets, and the reset arrived between this side reading a `PING` and writing its
  * answer. `sun.net.ConnectionResetException` escaped the read loop and killed the process.
  *
- * The fix does not stop at not crashing. A write can fail while reads stall, so the connection whose
- * `PONG` failed is retired at once through the one existing path, `endConnection(socket, NETWORK)`.
- * That path acts only on the still-active socket, which is what these tests hold it to.
+ * The fix does not stop at not crashing: the connection whose `PONG` failed is still ended, as one
+ * network loss through the one existing path, `endConnection(socket, NETWORK)`, which acts only on the
+ * still-active socket. Since STATUS §4 problem 171 the `PING` handler no longer decides that itself —
+ * deciding inside the read loop pre-empted a `BYE` already waiting behind the `PING` — so the read loop
+ * ends it with the reason it reads, and a connection whose writes fail while its reads stay silent is
+ * ended by the keepalive's PROTOCOL §1 verdict. These tests hold both halves to that.
  *
  * The write must fail on a connection that is still **live** when the `PING` is dispatched — the
  * phones' ordering. Closing the socket would end the connection first, and ADR-025 then refuses the
@@ -48,9 +55,13 @@ import kotlin.test.assertTrue
  * (`ControlSessionManager.swift`'s `PING` case).
  */
 class PongWriteFailureTest {
-    /** Against the unguarded `handlePing`, `handleFrame` throws `IOException("Connection reset")`. */
+    /**
+     * Against the unguarded `handlePing`, `handleFrame` throws `IOException("Connection reset")`. Since problem
+     * 171 the handler counts the failure and leaves the verdict to the read loop and the keepalive: the
+     * connection is still ended, once, as a network loss, within PROTOCOL §1's bound.
+     */
     @Test
-    fun `a PONG that cannot be written retires its own connection once, and the link recovers`() =
+    fun `a PONG that cannot be written ends its own connection once, and the link recovers`() =
         withTrustedPair { pair ->
             val first = pair.connectAndAwait(expectedConnections = 1)
             val attempts = first.socket.failWrites()
@@ -58,8 +69,12 @@ class PongWriteFailureTest {
             pair.manager.handleFrame(first, ping())
 
             assertTrue(attempts.get() > 0, "the PONG write was really attempted")
-            assertNull(pair.manager.currentReadBinding(), "the connection whose write failed is retired")
+            assertTrue(pair.manager.pongWriteFailures > 0, "and its failure counted, not thrown")
+            assertSame(first.socket, pair.manager.currentReadBinding()?.socket, "the PING handler is not the verdict")
+            // Writes fail and the peer reads no PONG, so the keepalive verdict ends the connection within
+            // PROTOCOL §1's 6 s silence rule (≤ 8 s with the 2 s cadence; FsmSession.TIMEOUT_MS is 15 s).
             pair.session.awaitStatus(SessionStatus.RECONNECTING)
+            assertNull(pair.manager.currentReadBinding(), "the connection whose writes failed is retired")
             assertEquals(
                 listOf(ControlEvent.LinkLost(LinkLossReason.NETWORK, retiredAuthGeneration = first.generation)),
                 pair.linkLosses(),
@@ -110,6 +125,46 @@ class PongWriteFailureTest {
             )
         }
 
+    /**
+     * STATUS §4 problem 171, the Android half. A peer that ends the session deliberately writes `PING`s (its
+     * clock burst or keepalive), then `BYE`, then closes without waiting (ADR-012 Amendments A6 and A8, ADR-031). The
+     * `PONG` answering one of those `PING`s can fail — the peer's close has already reset the connection —
+     * while the `BYE` is still waiting to be read behind it. `handlePing` runs inside the read loop, so
+     * retiring the connection there as `NETWORK` pre-empted that `BYE`: a deliberate end was reported as a
+     * link loss, and `SessionCoordinator` dialled a peer that had ended.
+     *
+     * Deterministic: only this side's output fails (as in the tests above). Its first write parks until the
+     * peer has put `PING` and then `BYE` on the real TLS connection, so the `BYE` is already waiting to be read
+     * when the failure lands — the production ordering — and the read loop meets the frames in that order.
+     */
+    @Test
+    fun `a PONG write failure does not pre-empt a BYE already behind it`() =
+        withTrustedPair { pair ->
+            val first = pair.connectAndAwait(expectedConnections = 1)
+            val entered = CompletableDeferred<Unit>()
+            val release = CountDownLatch(1)
+            first.socket.parkThenFailWrites(entered, release)
+            // This side's `Connected` says nothing about the peer's: each side activates on its own. Wait for the
+            // peer's authenticated connection before writing on it (a loaded run once wrote before it existed).
+            withTimeout(FsmSession.TIMEOUT_MS) { while (pair.dialler.currentReadBinding() == null) delay(POLL_MS) }
+
+            assertTrue(pair.dialler.writeRawFrame(ping().envelope), "the peer's PING is on the wire")
+            withTimeout(FsmSession.TIMEOUT_MS) { entered.await() } // this side is now writing, and will fail
+            assertTrue(pair.dialler.writeRawFrame(bye()), "and the peer's BYE is waiting behind it")
+            release.countDown()
+
+            withTimeout(FsmSession.TIMEOUT_MS) { while (pair.linkLosses().isEmpty()) delay(POLL_MS) }
+            assertEquals(
+                listOf(ControlEvent.LinkLost(LinkLossReason.BYE, retiredAuthGeneration = first.generation)),
+                pair.linkLosses(),
+                "the peer's deliberate end, not a network loss",
+            )
+            pair.session.awaitStatus(SessionStatus.ENDING)
+            delay(FsmSession.SETTLE_MS)
+            assertEquals(1, pair.linkLosses().size, "reported once")
+            assertTrue(SessionStatus.RECONNECTING !in pair.session.visitedStatuses, "no reconnect to a peer that ended")
+        }
+
     private class Pair(
         val scope: CoroutineScope,
         val manager: ControlSessionManager,
@@ -117,15 +172,27 @@ class PongWriteFailureTest {
         val port: Int,
         val dialler: ControlSessionManager,
         val diallerPeer: TestPeer,
+        /** The dialler's events, each with its time since the pair was built: what a failed dial reports. */
+        val diallerLog: MutableList<String>,
+        val startedNs: Long,
     ) {
         fun linkLosses() = session.events.filterIsInstance<ControlEvent.LinkLost>()
 
         suspend fun connectAndAwait(expectedConnections: Int): ReadFrameBinding {
             withTimeout(FsmSession.TIMEOUT_MS) { while (dialler.currentReadBinding() != null) delay(POLL_MS) }
+            diallerLog.add("${(System.nanoTime() - startedNs) / NANOS_PER_MS}ms dial $expectedConnections")
             dialler.connectTo("127.0.0.1", port, diallerPeer.local)
-            withTimeout(FsmSession.TIMEOUT_MS) {
-                while (session.countOf { it is ControlEvent.Connected } < expectedConnections) delay(POLL_MS)
-            }
+            val connected =
+                withTimeoutOrNull(FsmSession.TIMEOUT_MS) {
+                    while (session.countOf { it is ControlEvent.Connected } < expectedConnections) delay(POLL_MS)
+                }
+            // Said, not just timed out: what each side reached is what tells a dial that failed from one that hung.
+            assertNotNull(
+                connected,
+                "connection $expectedConnections never authenticated: listener events ${session.events}, " +
+                    "listener ${manager.diagnostics.value.controlState}, dialler ${dialler.diagnostics.value.controlState}, " +
+                    "dialler events ${synchronized(diallerLog) { diallerLog.toList() }}",
+            )
             return assertNotNull(manager.currentReadBinding(), "connection $expectedConnections must be live")
         }
 
@@ -148,7 +215,12 @@ class PongWriteFailureTest {
                 dialler.startListening(b.local)
                 // IDLE -> DISCOVERING -> PAIRING, as a dial would leave it; the trusted pin opens CONNECTING.
                 assertTrue(session.apply(SessionEvent.StartDiscovery) && session.apply(SessionEvent.PeerSelected))
-                body(Pair(scope, manager, session, port, dialler, b))
+                val startedNs = System.nanoTime()
+                val diallerLog = Collections.synchronizedList(mutableListOf<String>())
+                scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                    dialler.events.collect { diallerLog.add("${(System.nanoTime() - startedNs) / NANOS_PER_MS}ms $it") }
+                }
+                body(Pair(scope, manager, session, port, dialler, b, diallerLog, startedNs))
             } finally {
                 dialler.shutdown()
                 manager.shutdown()
@@ -161,6 +233,8 @@ class PongWriteFailureTest {
             rawEnvelope(PEER_B, "PING") { put("t1_mono_us", 1L) },
             versionOk = true,
         )
+
+    private fun bye() = rawEnvelope(PEER_B, "BYE") { put("reason", "user_ended") }
 
     /** Fails every write the way a reset connection does, and counts the attempts. */
     private fun ControlSocket.failWrites(): AtomicInteger {
@@ -207,5 +281,6 @@ class PongWriteFailureTest {
         val MONOTONIC: () -> Long = { System.nanoTime() / 1_000 }
         const val POLL_MS = 10L
         const val PARK_LIMIT_S = 30L
+        const val NANOS_PER_MS = 1_000_000L
     }
 }

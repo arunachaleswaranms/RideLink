@@ -185,3 +185,120 @@ notification this ADR built:
   muted and intercom + music states, with no microphone opened) prove the posts, on an emulator. What
   SystemUI draws on the OnePlus — three-track lock-screen progression, music-only copy — is the
   post-merge physical check; the intercom half stays **PENDING — AUTHENTICATED PEER UNAVAILABLE**.
+
+## Amendment A2 — 2 December 2026 — an external controller drives transport through the coordinator, and nothing else (SEC-010)
+
+**Status of the ADR: still Accepted.** One service, one `MediaSession`, one player and one queue owner,
+all unchanged. What changes is what the session lets something *outside* the app do.
+
+### Context
+
+§2 decided that the session's play/pause/seek/next/previous "route directly to `MusicCoordinator`". The
+implementation was `MusicSessionPlayer`, a Media3 `ForwardingPlayer` that overrode `play`, `pause`,
+`seekTo(position)`, `seekTo(index, position)` and the next/previous variants, and offered next and
+previous whatever the single-item player said. **Every other `Player` method fell through to the real
+`ExoPlayer`, and every command the real player offered was offered to every controller.** The Phase 5A
+assessment (SEC-010) found that this put one phone's playback outside both ADR-024 Amendment A14's gate
+("never route a local music control … around `MusicCoordinator`'s gate") and ADR-027's single gain owner:
+
+- **Stop** reached `ExoPlayer.stop()` on this phone alone — playback unloaded on one phone of a
+  synchronised ride, no `PAUSE` on the wire, the other phone still playing.
+- **Fast-forward, rewind, seek-to-default-position and `setPlayWhenReady`** moved or started this phone's
+  player directly, never as a leader-ordered command.
+- **Speed** (`setPlaybackSpeed`/`setPlaybackParameters`) overwrote ADR-004's drift nudge, which must always
+  end at exactly 1.0 (rule 18); **volume** overwrote ADR-027's coexistence gain (rule 26).
+- **Repeat and shuffle, media items and the queue, prepare and release** all reached the player behind
+  the queue owner (repeat-one on the single-item player would loop the track without ever ending it, so
+  the queue would never advance).
+- `seekTo(index, position)` ignored the index and re-aimed a seek meant for another item at the current one.
+
+Measured before the fix: on the JVM, 9 of 10 new tests red against the pre-fix wrapper (the tenth is pure
+arithmetic). On the emulator, a real Media3 `MediaController` connected through the token on the posted
+notification was offered `PREPARE`, `SEEK_TO_MEDIA_ITEM`, `SET_SPEED_AND_PITCH`, `SET_SHUFFLE_MODE`,
+`SET_REPEAT_MODE`, `SET_PLAYLIST_METADATA`, `CHANGE_MEDIA_ITEMS`, `SET_VOLUME`, `SET_VIDEO_SURFACE`,
+`SET_TRACK_SELECTION_PARAMETERS`, `SET_MEDIA_ITEM` and `SET_AUDIO_ATTRIBUTES`, and its Stop never reached
+the coordinator.
+
+### Decision (amendment)
+
+1. **Every external mutation goes to the coordinator or is refused.** `MusicSessionPlayer` now overrides
+   **every** mutating `Player` method. The supported ones become exactly one call on
+   `ExternalTransport` — `MusicCoordinator`'s existing `play`/`pause`/`seek`/`next`/`previous`, the
+   same calls an in-app tap makes, so the gate, the leader-ordered path and local queue ownership apply
+   unchanged and no coordinator entry point is added:
+
+   | External command | Becomes |
+   |---|---|
+   | `play`, `pause` | `play()`, `pause()` |
+   | `setPlayWhenReady(b)` | `play()` / `pause()` — never the player's own flag |
+   | `stop` | `pause()` — **Stop is a synchronised pause**: it keeps the position and acts on both phones; there is no synchronised "unload" and one phone must never unload alone |
+   | `seekTo(position)`, `seekToDefaultPosition()` | `seek(position)` / `seek(0)` |
+   | `seekTo(index, position)`, `seekToDefaultPosition(index)` | `seek(…)` only when `index` is the current item; otherwise refused |
+   | `seekForward`, `seekBack` | `seek(target)`, the target computed exactly as Media3's `BasePlayer` does from the player's own increments (15 s / 5 s by default), clamped to the item |
+   | every next/previous variant | `next()` / `previous()` |
+
+   Everything else is a no-op: `prepare`, `release`, speed and pitch, repeat, shuffle, player volume and
+   mute, device volume (all eight variants), audio attributes, track selection, playlist metadata, every
+   media-item and queue mutation, and the video surfaces. A JVM reflection test fails if a pinned-Media3
+   `Player` method that mutates is not overridden, so a Media3 upgrade that adds one cannot fall through
+   silently.
+2. **What a controller is offered is policy, not the real player's list.** `ExternalControlPolicy` (pure)
+   has three kinds and no fourth: transport (offered when the real player offers it — a seek needs a
+   seekable item), next/previous (always; only the queue owner knows what "next" means), and the reads a
+   controller needs to draw itself. `MusicSessionPlayer` answers `isCommandAvailable`/`getAvailableCommands`
+   from it, and wraps each listener so `onAvailableCommandsChanged` carries the **filtered** set (Media3
+   1.11's `ForwardingPlayer` passes the raw set through, and the session forwards it to controllers).
+3. **The session's own grant says the same.** `ExternalControllerCallback.onConnect` grants every
+   controller the policy's commands and **no** session commands; `onPlayerCommandRequest` refuses anything
+   else. Every controller gets the same grant: the lock screen, SystemUI's card, a Bluetooth target and an
+   app holding the token cannot be told apart reliably, and none needs more than transport.
+
+   The three layers do not rely on each other. The one that holds if both others were bypassed is
+   decision 1.
+4. **Prepare never reaches the player, and Media3's own Play still works.** Verified against Media3 1.11.0
+   bytecode: `Util.handlePlayButtonAction` calls `prepare()` at IDLE only if `PREPARE` is offered, and
+   `seekToDefaultPosition()` at ENDED if that is offered, then `play()`. So Play from IDLE is `play()`
+   alone, and Play from ENDED is `seek(0)` then `play()` — both through the coordinator, both on both
+   phones in a ride. The player is prepared only by its owner (`ExoPlayerMusicPlayer`'s `Load`, the
+   synchronised pre-roll's `syncLoad`).
+5. **Internal operations are untouched.** `ExoPlayerMusicPlayer` drives `ExoPlayer` directly for load,
+   play, pause, seek, stop, the drift rate and the coexistence gain — never through the session wrapper —
+   so nothing above restricts them. The Android 12 notification actions already called the coordinator.
+6. **iOS is already this shape and is unchanged.** `NowPlayingController` registers `play`, `pause`,
+   `nextTrack`, `previousTrack` and `changePlaybackPosition`, each a call on its `MusicCoordinator`, and
+   nothing else, so every other `MPRemoteCommand` is unsupported. Android's extra affordances (Stop,
+   fast-forward/rewind, seek-to-default, `setPlayWhenReady`) exist because Media3 and helmet units send
+   them; each maps onto the same coordinator calls.
+
+### Consequences
+
+- **Stop no longer stops.** It pauses, keeps the position, and in a synchronised ride pauses both phones.
+  Fast-forward and rewind are synchronised seeks. Previously each changed one phone only.
+- **Play from ENDED replays the ended track.** A follower holding a finished track for the leader's `NEXT`
+  turns a lock-screen Play into a synchronised `seek(0)` + play intent, which is Media3's own meaning. The
+  seek used to run on one phone.
+- **A lock-screen Play after a player error no longer re-prepares the player.** A failure other than a
+  missing file leaves `ExoPlayer` IDLE with the item still selected. Media3 used to call `prepare()` on the
+  real player before the Play. Now the lock screen does exactly what the in-app Play does: a plain Play,
+  which does not recover that state (pre-existing). Re-preparing is a local effect with no synchronised
+  equivalent, and a re-prepare with `playWhenReady` still set would start audio on one phone. A recovery
+  affordance would be a change to the shared Play path for both surfaces, and is not made here.
+- **Two pre-existing behaviours were observed, not changed.**
+  - A bare PAUSE key while the local player is already paused is dropped by the framework. The session
+    advertises no `ACTION_PAUSE` then, and because this service posts its own media notification (A1) no
+    Media3 notification controller is connected, so a legacy controller's key takes the framework's
+    default path. The single PLAY_PAUSE key works in both states.
+  - When the queue ends the service releases the session (A1's lifecycle), so no external controller can
+    restart playback. The in-app Play restarts the queue from the top and brings the session back.
+- **Residuals.** Any app granted notification-listener access can read the session token and send what
+  the lock screen can, which is transport only and through the leader-ordered path. Hardware volume keys
+  and AVRCP absolute volume change the platform stream volume through `AudioManager`, not the player, so
+  they are neither blocked nor able to touch the coexistence gain. The overrides and the 37 listener
+  forwarders are written against Media3 1.11.0. Kotlin's `by` delegation does not forward Java default
+  methods, which was measured and is why the forwarders are explicit. The reflection tests fail on any
+  Media3 upgrade that adds a mutator or a callback.
+- **Not verified physically.** `MusicSessionPlayerTest` (JVM, 11) and `MusicSessionExternalControlTest`
+  (emulator) cover the routing. The emulator test runs the real app's session, controllers, media keys,
+  ENDED and IDLE, the queue's end and a re-created session, and passed 4 of 4 runs on API 36. What
+  SystemUI draws, what a real helmet sends, and a live intercom duck are TEST_PLAN "Phase 5B.2" manual
+  checks; the synchronised half needs the second phone.

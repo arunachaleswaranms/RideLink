@@ -72,6 +72,24 @@ final class IntercomCommandMailboxTests: XCTestCase {
         XCTAssertEqual(IntercomCommandKind.allCases, drained, "drain order must be the declared kind order")
     }
 
+    /// STATUS §4 problem 164: `pending` is the drain a producer projects the gate over, so it must be
+    /// exactly what `poll()` would return, in the same order, and reading it must change nothing. Mirrors
+    /// Android's `pending is the poll order and removes nothing`.
+    func testPendingIsThePollOrderAndRemovesNothing() {
+        var mailbox = IntercomCommandMailbox()
+        mailbox.offer(.pttHeld(true))
+        mailbox.offer(.userMuted(true))
+        mailbox.offer(.policySelected(.modeC))
+        mailbox.offer(.pttHeld(false))
+        let pending = mailbox.pending
+        XCTAssertEqual(pending, mailbox.pending, "reading is idempotent")
+        XCTAssertEqual(mailbox.count, 3, "reading removes nothing")
+        var drained: [IntercomInput] = []
+        while let next = mailbox.poll() { drained.append(next) }
+        XCTAssertEqual(pending, drained, "pending is exactly the drain, in order")
+        XCTAssertTrue(mailbox.pending.isEmpty)
+    }
+
     /// **The guarantee the fixed drain order buys.** `IntercomTransmission` is deliberately not
     /// commutative across kinds — a policy switch and a capture close reset the gate's transient state —
     /// so what callers need is not an order-blind reducer but an order-blind *pipeline*. Every arrival

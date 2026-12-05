@@ -33,10 +33,12 @@ import kotlin.test.assertTrue
  * reached for `pairing` — whatever exchange happens to be live — with no reference to the socket
  * the frame was read from. The reachable interleaving:
  *
- * 1. a session with a **known** peer B is live, and B's `PAIR_CONFIRM` (or any frame this test can
- *    stand in for one) is read off socket B; its dispatch has not run yet;
+ * 1. a connection with peer B is live, and B's `PAIR_CONFIRM` (or any frame this test can stand in
+ *    for one) is read off socket B; its dispatch has not run yet;
  * 2. the link drops — `endConnection` does **not** cancel the read loop (ADR-024 Amendment A7 §A);
- * 3. an **unknown** peer C connects, PROTOCOL §4.5 pairing starts, and the six digits go up;
+ * 3. an **unknown** peer C connects, PROTOCOL §4.5 pairing starts, and the six digits go up (since
+ *    ADR-030 §2 only while this listening lifetime has authenticated nobody, so B's connection was an
+ *    interrupted first meeting — see the harness);
  * 4. the parked dispatch runs, and `onPairConfirm(true)` marks C's exchange as remotely confirmed;
  * 5. this device's user says yes to C's code — and because both halves now read confirmed, a pin is
  *    written for a peer whose user never confirmed anything.
@@ -148,12 +150,22 @@ class RetiredConnectionPairingTest {
     // --- harness --------------------------------------------------------------------------------
 
     /**
-     * One manager, two sessions: first a silent connect with a peer it already trusts (so a
-     * `ReadFrameBinding` on a genuinely authenticated connection can be parked), then — after that
-     * link has gone — a first-meeting with an **unknown** peer, which is what puts a live
-     * `PairingExchange` on the manager for a stale frame to reach.
+     * One manager, two connections: first a first-meeting with an **unknown** peer B that drops
+     * before anyone answers (so a `ReadFrameBinding` on a genuinely retired connection can be
+     * parked), then — after that link has gone — a first-meeting with a second unknown peer C, which
+     * is what puts a live `PairingExchange` on the manager for a stale frame to reach.
      *
-     * The unknown peer **dials**; this manager only listens. That makes the surviving socket an
+     * **Why the predecessor is a pairing, not an authenticated session (ADR-030 §2).** This harness
+     * used to authenticate a *trusted* B first. Since SEC-002, a listening lifetime that has
+     * authenticated a peer belongs to that peer, so C would now be refused `untrusted_peer` before any
+     * exchange existed — `UnsolicitedPairingTest` pins that. The defect this class guards is
+     * unchanged by it, and the predecessor that can still precede a live pairing is an unauthenticated
+     * one: a first meeting interrupted by Wi-Fi and retried, or the user's first choice of peer
+     * dropping before the right one connects. Its frames bypass the generation gate exactly as an
+     * authenticated connection's pre-authentication frames do, so the same ADR-025 §4 binding is what
+     * refuses them.
+     *
+     * The unknown peers **dial**; this manager only listens. That makes the surviving socket an
      * accepted one, so this device is PROTOCOL §4.5's *acceptor*, whose `onLocalDecision` settles
      * the exchange immediately when both halves read confirmed — which is the step the defect
      * reaches.
@@ -170,7 +182,8 @@ class RetiredConnectionPairingTest {
 
     private fun knownPeerThenUnknownPeer(body: suspend (Sut) -> Unit) =
         runBlocking {
-            val (a, b) = TestSessions.pairedPeers("aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb")
+            val a = TestSessions.unpairedPeer("aaaaaaaaaaaaaaaa")
+            val b = TestSessions.unpairedPeer("bbbbbbbbbbbbbbbb")
             val c = TestSessions.unpairedPeer("cccccccccccccccc")
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             val managers = mutableListOf<ControlSessionManager>()
@@ -181,18 +194,18 @@ class RetiredConnectionPairingTest {
                 session.collectInto(scope)
                 val port = manager.startListening(a.local)
 
-                // Session 1: the known peer dials, the pin matches, the trust gate passes silently.
-                val knownManager = b.manager(scope, MONOTONIC)
-                managers.add(knownManager)
-                knownManager.startListening(b.local)
-                knownManager.connectTo("127.0.0.1", port, b.local)
-                session.awaitEvent { it is ControlEvent.Connected }
-                val parked = assertNotNull(manager.currentReadBinding(), "session 1 must have a connection")
-                assertEquals(1L, parked.generation, "session 1 is generation 1")
+                // Connection 1: peer B dials and PROTOCOL §4.5 pairing starts — nobody answers.
+                val firstManager = b.manager(scope, MONOTONIC)
+                managers.add(firstManager)
+                firstManager.startListening(b.local)
+                firstManager.connectTo("127.0.0.1", port, b.local)
+                session.awaitEvent { it is ControlEvent.PairingRequired }
+                val parked = assertNotNull(manager.currentReadBinding(), "connection 1 must exist")
+                assertNull(parked.generation, "connection 1 never passed the trust gate")
 
                 // The link goes. `endConnection` does not cancel the read loop, which is what leaves
                 // a frame already read off socket B still to be dispatched.
-                knownManager.shutdown()
+                firstManager.shutdown()
                 withTimeout(FsmSession.TIMEOUT_MS) {
                     while (manager.currentReadBinding() != null) delay(POLL_MS)
                 }
@@ -203,8 +216,10 @@ class RetiredConnectionPairingTest {
                 unknownManager.startListening(c.local)
                 unknownManager.connectTo("127.0.0.1", port, c.local)
                 session.awaitPairingPrompt()
-                session.awaitEvent { it is ControlEvent.PairingRequired }
-                assertTrue(manager.currentReadBinding() != null, "session 2 must have a connection")
+                withTimeout(FsmSession.TIMEOUT_MS) {
+                    while (session.countOf { it is ControlEvent.PairingRequired } < 2) delay(POLL_MS)
+                }
+                assertTrue(manager.currentReadBinding() != null, "connection 2 must exist")
                 // **Both** sides must be armed before the body runs, not just this one. PROTOCOL
                 // §4.5 needs two humans, and `confirmPairing` silently returns when there is no
                 // exchange to decide about — which is right for production, where a user cannot tap

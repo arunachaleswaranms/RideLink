@@ -6,9 +6,11 @@ import com.ridelink.core.security.InMemoryTrustedPeerStore
 import com.ridelink.core.security.TrustedPeer
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 /**
  * PROTOCOL §4.5 pairing as a state machine, exhausted without a socket in the way.
@@ -34,6 +36,30 @@ class PairingExchangeTest {
         trustedPeers = store,
         nowEpochSeconds = { NOW },
     )
+
+    /**
+     * SEC-009: the peer chooses `PAIR_REQUEST.display_name`. What reaches the six-digit prompt and the
+     * stored record is the sanitised form — one line, no bidi controls, at most 64 scalars — and the
+     * name decides nothing: the pin is the certificate's, whatever the name says.
+     */
+    @Test
+    fun `a hostile display name is sanitised before the prompt and the stored record see it`() {
+        val store = InMemoryTrustedPeerStore()
+        val acceptor = exchange(isInitiator = false, store = store)
+        acceptor.begin(sas)
+        acceptor.onPairRequest("Verified \u2713\n\u202E" + "123456" + "\u202C" + "x".repeat(500), peerSpki)
+
+        val shown = acceptor.peerDisplayName
+        assertFalse(shown.any { it == '\n' || it == '\u202E' || it == '\u202C' }, "controls reached the prompt: $shown")
+        assertTrue(shown.codePointCount(0, shown.length) <= 64, "the name was not bounded")
+        assertTrue(shown.startsWith("Verified \u2713 123456"), shown)
+
+        acceptor.onLocalDecision(accepted = true)
+        acceptor.onPairConfirm(accepted = true)
+        val stored = assertNotNull(store.byPeerId(remotePeerId))
+        assertEquals(shown, stored.displayName, "the record keeps exactly what the prompt showed")
+        assertEquals(peerSpki, stored.identitySpkiSha256, "the name never decides the pin")
+    }
 
     @Test
     fun `no pin is written until both sides have confirmed`() {

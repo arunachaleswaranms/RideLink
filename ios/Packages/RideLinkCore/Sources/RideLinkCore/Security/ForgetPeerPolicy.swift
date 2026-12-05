@@ -20,12 +20,17 @@ public enum ForgetPeerPolicy {
     public static func permits(_ status: SessionStatus) -> Bool { status == .idle }
 }
 
-/// What `SessionCoordinator.forgetPeer` did (STATUS §4 problem 126). Mirrors Android's `ForgetPeerResult`.
+/// What `SessionCoordinator.forgetPeer` did (STATUS §4 problem 126; SEC-007, ADR-012 Amendments A4 and A10).
+/// Mirrors Android's `ForgetPeerResult`.
 public enum ForgetPeerResult: Sendable, Equatable, CaseIterable {
-    /// The pin is gone; the next connection to that phone pairs afresh with a six-digit code.
+    /// The pin is gone from memory and from storage; the next connection to that phone pairs afresh with a
+    /// six-digit code.
     case forgotten
+    /// Nothing was stored for that phone.
+    case notStored
+    /// The pin is gone from what this process trusts, but storage could not be rewritten: the phone may be
+    /// trusted again after RideLink restarts. Calling `SessionCoordinator.forgetPeer` again retries the write.
+    case notPersisted
     /// A session is not `.idle`. Nothing changed; the user ends the session first.
     case refusedSessionActive
-    /// The store could not make the removal durable. Nothing changed; the phone is still trusted.
-    case failed
 }

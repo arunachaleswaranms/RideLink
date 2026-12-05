@@ -118,8 +118,6 @@ class SessionCoordinatorDiagnosticsExportTest {
             LocalHandshakeIdentity(
                 displayName = "test-device",
                 platform = "android",
-                osVersion = "test",
-                appVersion = "test",
                 connTiebreak = ConnTiebreak(localTiebreakHex),
                 identitySpkiSha256 = SpkiHash("sha256:$LOCAL_SPKI_HEX"),
             )

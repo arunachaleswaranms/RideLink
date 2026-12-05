@@ -3,7 +3,31 @@
 **Status:** specification baseline for Phases 1–5. **Wire version:** `1` — and **V1 is still under
 construction, not yet a compatibility contract**; see §2 rule 4a for exactly what that permits and
 when it stops applying.
-**Last updated:** 8 September 2026 (Phase 5 — §5 gained the follower-intent convention
+**Last updated:** 2 December 2026 (security remediation SEC-008 — §4.1: `HELLO` no longer carries
+`display_name`, `platform`, `os_version` or `app_version`. Nothing ever read them; a receiver ignores
+them when an older v1 build still sends them (§2 rule 1), which the new `vectors/hello/` pins. **This
+is a wire change** — four fields removed from one message, none added, none changed meaning — made
+under §2 rule 4a; `PAIR_REQUEST` keeps its `display_name` and `platform`. The accepted residual is
+recorded in §4.1; see [ADR-012 Amendment A9](DECISIONS/ADR-012-spki-peer-identity.md)).
+Previously 29 November 2026, later the same day (Phase 3B security policy — §4.2 and §4.5:
+with a trusted peer stored, an unknown identity is refused `untrusted_peer` unless the user has opened
+explicit pairing mode, and a refused handshake on a connection that reached the phone never changes
+session state. **No message, field, value or error code changed**; see
+[ADR-030 Amendment A2](DECISIONS/ADR-030-unauthenticated-connection-admission.md) and
+[ADR-012 Amendment A3](DECISIONS/ADR-012-spki-peer-identity.md)).
+Previously 29 November 2026 (security remediation SEC-002–SEC-005 — §1 gained the
+admission bounds and deadlines a listener applies to connections that have not authenticated; §4.2's
+rule is scoped to connections from **one identity**; §4.5's pairing rate limit is now specified
+exactly and its "no pairing timeout" is **replaced by a 120 s pre-authentication deadline**; §8.2's
+provider keeps accepting until the authorised bulk connection arrives. **No message, field, value or
+error code changed**; every refusal uses an existing §4.6 code; see
+[ADR-030](DECISIONS/ADR-030-unauthenticated-connection-admission.md)).
+Previously 26 November 2026 (security remediation SEC-001/SEC-011 — §1 gained
+`MAX_JSON_NESTING_DEPTH` (**16**), checked on the raw frame before it is parsed, with the existing
+`malformed_frame` answer; §2 states what "hex" has always meant for an identifier: ASCII `0-9a-f`
+only. **No field, value or existing bound changed, and no valid v1 frame is refused** — the deepest
+one is 5; see [ADR-006 Amendment A1](DECISIONS/ADR-006-json-control-encoding.md#amendment-a1--26-november-2026--a-nesting-depth-bound-before-parsing)).
+Previously 8 September 2026 (Phase 5 — §5 gained the follower-intent convention
 (`command_seq: 0`), `RESUME`'s and `PLAYBACK_STATE`'s payloads, and the shared `MAX_WIRE_INT` bound;
 §9's queue cap is corrected from 2 000 to **1 000** (2 000 does not fit `MAX_CONTROL_FRAME_BYTES`,
 which does not move) and `status` is **removed** from `QUEUE_SNAPSHOT` (§9 called it untrusted in the
@@ -46,8 +70,13 @@ sync, playback commands, queue replication, catalogue manifests and transfer neg
 | `MAX_VOICE_CANDIDATE_BYTES` | **512** — one `VOICE_ICE` `candidate`, §7.5 |
 | `MAX_QUEUE_ITEMS` | **1 000** — the shared queue's cap, §9 ([ADR-024 §6](DECISIONS/ADR-024-synchronized-playback-integration.md)) |
 | `MAX_WIRE_INT` | **9 007 199 254 740 991** (2^53 − 1) — every `uint64` field's bound, §5 |
-| Keepalive | `PING` every 2 s; peer declared lost after 6 s of silence. The bound holds while a write on the same connection is stalled: the loss decision never waits for a write, and a network-loss retirement shuts the TCP send direction before it closes, so no `close_notify` is sent on that path. Local behaviour; no wire change ([ADR-007 Amendment A3](DECISIONS/ADR-007-control-channel-over-tcp-tls.md), STATUS §4 problem 137) |
-| `HELLO` exchange deadline | **6 s** from the end of the TLS handshake to a complete `HELLO`/`HELLO_ACK` exchange, on both sides; the connection is then closed. The same silence rule as the keepalive, applied before the keepalive exists. It bounds `HELLO` only — the §4.5 pairing wait that follows stays deliberately unbounded. Local behaviour; no wire change ([ADR-007 Amendment A2](DECISIONS/ADR-007-control-channel-over-tcp-tls.md), STATUS §4 problem 103) |
+| `MAX_JSON_NESTING_DEPTH` | **16** — the most containers (objects or arrays) enclosing any point of a frame, the envelope object counting as 1. The deepest v1 frame is `STATE_SNAPSHOT` at 5 (`payload.queue.items[]{…}`) ([ADR-006 Amendment A1](DECISIONS/ADR-006-json-control-encoding.md#amendment-a1--26-november-2026--a-nesting-depth-bound-before-parsing)) |
+| Keepalive | `PING` every 2 s; peer declared lost after 6 s without an **accepted** `PONG` — one answering a `PING` this side sent on this connection within the last 6 s, each accepted once (§6, [ADR-031 §3](DECISIONS/ADR-031-local-termination-never-waits-on-the-peer.md)). One keepalive `PING` is in flight at a time, its timeout bounds the whole round trip (write included), and judging liveness never waits on its write. The bound therefore holds while a write on the same connection is stalled; a network-loss retirement shuts the TCP send direction before it closes ([ADR-007 Amendment A3](DECISIONS/ADR-007-control-channel-over-tcp-tls.md), STATUS §4 problem 137), and since [ADR-012 Amendment A6](DECISIONS/ADR-012-spki-peer-identity.md) every Android close does, so Android sends no `close_notify` on any ending. Local behaviour; no wire change |
+| `HELLO` exchange deadline | **6 s** from the end of the TLS handshake to a complete `HELLO`/`HELLO_ACK` exchange, on both sides; the connection is then closed. The same silence rule as the keepalive, applied before the keepalive exists. It bounds `HELLO` only; the §4.5 pairing wait that follows has its own deadline (below). Local behaviour; no wire change ([ADR-007 Amendment A2](DECISIONS/ADR-007-control-channel-over-tcp-tls.md), STATUS §4 problem 103) |
+| TLS handshake deadline | **5 s** for the *whole* handshake, accepted or dialled — not per read, which a host trickling one byte at a time defeats. The connection is then closed ([ADR-030 §1](DECISIONS/ADR-030-unauthenticated-connection-admission.md)) |
+| Unauthenticated connections held | at most **8** at once and **2 per remote address**, in each of two stages: TLS handshake → `accept()`, and `HELLO` → duplicate resolution. Beyond either bound a new connection is closed on arrival, never queued. A handshaken connection no `accept()` caller takes within **5 s** is closed (ADR-030 §1, §4) |
+| Pre-authentication frame budget | an unauthenticated connection may send **16** frames that achieve nothing — undecodable, or of a type reserved for an authenticated session; the 17th ends it with `malformed_frame` (ADR-030 §4) |
+| Pairing deadline | **120 s** from the six digits appearing to both users answering; then the pairing fails as a refusal does (§4.5) |
 
 `MAX_CONTROL_FRAME_BYTES` is a defensive limit and does **not** move: a control message larger
 than 256 KiB is a bug or an attack. Payloads that can legitimately grow without bound — the
@@ -55,6 +84,35 @@ library manifest being the only one in V1 — are **paginated** rather than acco
 raising the cap ([ADR-013](DECISIONS/ADR-013-paginated-manifest-sync.md)). A receiver that reads
 a length prefix greater than `MAX_CONTROL_FRAME_BYTES` sends `ERROR/frame_too_large` and closes
 the connection without reading the body.
+
+`MAX_JSON_NESTING_DEPTH` is the same kind of limit and does not move either. A receiver checks it
+on the raw body **before** handing the body to a JSON parser — never by letting a recursive parser
+find out — with one linear pass that counts `[` and `{` outside strings (a string runs from an
+unescaped `"` to the next unescaped `"`, a backslash escaping exactly one character). A frame that
+nests deeper is answered exactly as any other unparseable frame (§2): `malformed_frame`, the frame is
+dropped, and because the framing itself is intact the connection survives. The check applies to the
+whole frame — an unknown envelope field is walked by the parser too — and to every connection,
+authenticated or not. The scanner reads UTF-8, so a body in any other encoding is `malformed_frame`
+as well: some JSON decoders accept UTF-16 or UTF-32 and detect it from the bytes, and in UTF-16 a
+character such as U+5C22 (bytes `22 5C`) reads to a byte scanner as a quote and a backslash and can
+hide the nesting after it. The other 11 levels are headroom for fields a later v1 peer may add, which
+rule 1 of §2 obliges a receiver to tolerate. Before this bound, a few hundred nested arrays from an
+unauthenticated peer on the Wi-Fi exhausted the reader's stack and killed the app on both platforms
+(SEC-001).
+
+**What a sender emits is strict, and what a receiver tolerates beyond that is not part of the
+contract.** A sender writes RFC 8259 JSON in UTF-8: no byte-order mark, no duplicate keys, no trailing
+commas, no comments, no unquoted or non-finite literals, no lone surrogates, no raw control characters
+in a string. The two receivers' parsers (kotlinx.serialization on Android, Foundation's `JSONDecoder`
+on iOS) do **not** reject the same malformed inputs, and nothing may rely on either's leniency
+([ADR-006 Amendment A2](DECISIONS/ADR-006-json-control-encoding.md)): a duplicated key keeps its
+**last** value on Android and its **first** on iOS — including the envelope's `type`; Android accepts
+unquoted literals, `NaN`/`Infinity`, raw control characters, lone-surrogate escapes and a string
+`"v": "1"`; iOS accepts a UTF-8 byte-order mark, trailing commas and a `seq` of `1.0`. Each phone
+decodes a frame **once**, and its trust gate, pre-authentication allowlist and handler all read that
+one decoded envelope, so a frame cannot pass a check as one message and be acted on as another on the
+same phone; and no frame is ever forwarded to the other phone, so the two readings never meet. The
+`MAX_JSON_NESTING_DEPTH` scan holds against both parsers' leniencies (Phase 4B P3, measured).
 
 File bodies use a **separate TLS connection** so a large transfer cannot head-of-line-block a
 `PAUSE`. Its frames are binary, not JSON (§8.2).
@@ -105,6 +163,25 @@ Every control frame is an object with a fixed envelope and a type-specific `payl
    - After the first real release this paragraph stops applying and rule 3 governs alone: a required-field addition becomes a `v` bump, or a `§4.3` capability, whichever fits.
    The alternative — declaring V1 stable now and carrying compatibility shims for builds nobody is running — was rejected as pure cost. See [ADR-026](DECISIONS/ADR-026-session-lifecycle-teardown-and-restart.md) for where this was made explicit and why leaving both readings available was itself the bug.
 5. Timestamps are always `_mono_us` (monotonic) or `_session_us` (session clock). No field ever carries wall-clock time. This naming convention is deliberate: a reviewer can spot a scheduling bug by field name alone.
+
+**Hexadecimal means ASCII.** Every identifier this document describes as hex — `peer_id`,
+`conn_tiebreak`, `identity_spki_sha256`, `content_hash`, `quick_id`, `voice_session_id`,
+`revision_epoch`, `bulk_token`, the manifest `digest` — is made of exactly the sixteen ASCII
+characters `0-9a-f`, one byte each. Uppercase is refused, not normalised (one canonical form), and so
+is every non-ASCII character, including the fullwidth forms `０-９`, `ａ-ｆ` and `Ａ-Ｆ` that Unicode's
+`Hex_Digit` property admits. This is not a new rule; iOS had been testing `Hex_Digit` and accepting
+what Android refused (SEC-011). `protocol/vectors/hex-identifiers/` pins it.
+
+**ULIDs mean ASCII too.** Every ULID a receiver validates — `manifest_id`, `transfer_id` (including
+`TRANSFER_OFFER`'s) and `queue_item_id` — is exactly **26** characters, each one of the 32 single-byte
+ASCII characters of uppercase Crockford base32, `0123456789ABCDEFGHJKMNPQRSTVWXYZ` (no `I`, `L`, `O`,
+`U`). Lowercase is refused, not normalised, and so is every non-ASCII character: the check is made on
+the value's bytes, before any case conversion or Unicode equivalence could fold a look-alike into the
+alphabet. That is not a new rule either — it is what both platforms' `Ulid.generate()` produce and what
+Android always checked — but iOS compared `Character`s, whose equality is canonical equivalence, and
+so accepted U+212A KELVIN SIGN as `K` (Phase 4B P2). `protocol/vectors/ulid-identifiers/` pins it.
+`session_id` and `msg_id` are ULID-shaped but neither platform validates their format; neither is an
+authority (the table above).
 
 Note that rule 1 and the sizing rules of §8.1 interact: a page is sized by its **encoded byte
 length**, never by field count, so an added field cannot silently push a page over the frame cap.
@@ -188,19 +265,45 @@ connection's `PAIR_CONFIRM` would satisfy §4.5's remote half for a *different* 
 ```json
 {
   "peer_id": "b7c1e0d9a4f28356",
-  "display_name": "Rider",
-  "platform": "android",
-  "os_version": "15",
-  "app_version": "0.1.0",
   "protocol_versions": [1],
   "session_id_proposal": "01J9Z4M0Q7XK2V8R3T6Y1N5B",
-  "identity_spki_sha256": "sha256:9f2c4b7e0a1d38f5c6b29e74d0a15f83c47b6e29d81a05f3c7b4e69d2a0f18b5c",
+  "identity_spki_sha256": "sha256:938a44abe44950481ccd985943bb4a04fe04d21b07a7a46e266f3f122c2903f7",
   "conn_tiebreak": "5e2a9c40b7f13d86e0a4c95b28f7d613"
 }
 ```
 
+This example is the `protocol-example-identity` row of `vectors/hello/`, and every value in it is
+fabricated.
+
+**`HELLO` carries no device metadata** ([ADR-012 Amendment A9](DECISIONS/ADR-012-spki-peer-identity.md), SEC-008).
+It is written before the trust gate to whoever completed TLS — including a phone that is about to be
+refused `untrusted_peer` or `pin_mismatch` — so it carries the five fields the handshake reads and
+nothing else: no device name, no platform, no OS version, no app version. The name a user confirms
+travels only in `PAIR_REQUEST` (§4.5), on the surviving connection, during a pairing, and is
+sanitised there; nothing in V1 needs a platform or version from the peer (§4.3's `CAPABILITIES` is
+the place for anything that ever does, after authentication).
+
+*Compatibility.* A v1 build from before 2 December 2026 still sends `display_name`, `platform`,
+`os_version` and `app_version` in `HELLO`. A receiver ignores them (§2 rule 1) — they never
+affected a decision, and `vectors/hello/` pins that a `HELLO` with them, without them, with only some
+of them, or with hostile values in them gets the same verdict and the same `HELLO_ACK`. The change
+is compatible in **both** directions: an older v1 receiver never required the four fields either (its
+acceptor reads exactly the five above), so it accepts the new `HELLO` unchanged. No field was added
+and none changed meaning, so §2 rule 4a is not even needed; it is named only because this is a V1
+wire change.
+
+*Residual, accepted.* Removing the metadata does not make the phone anonymous to a peer that
+completes TLS. `peer_id` and `identity_spki_sha256` are persistent by design — they *are* the pinned
+identity (ADR-012) — and the certificate presented in the TLS handshake carries the same public key,
+so any phone on the same network that completes a TLS handshake can recognise this phone again
+across sessions. That is inherent to pinning one long-lived key, and changing it is an identity
+redesign, which SEC-008 deliberately is not. What SEC-008 removes is everything *beyond* that
+correlator: what kind of phone it is, what it is called, and which builds it runs.
+
 | Field | Meaning |
 |---|---|
+| `peer_id` | 16 lowercase hex characters (§2). Persistent; selects the stored pin. |
+| `protocol_versions` | The wire versions this build speaks. `[1]` in V1. |
 | `identity_spki_sha256` | `"sha256:"` ‖ lowercase hex of `SHA-256(DER SubjectPublicKeyInfo)` of the sender's long-term identity key. The **only** pinned identity value ([ADR-012](DECISIONS/ADR-012-spki-peer-identity.md)). 64 hex characters. |
 | `conn_tiebreak` | 16 random bytes as 32 lowercase hex characters. Generated per app process per discovery session, stable across every connection that process opens or accepts in that session, never persisted, unrelated to `peer_id` and to the discovery handle. Used **only** by §4.2. |
 | `session_id_proposal` | Resolved deterministically on the surviving connection: the **leader's** proposal wins. |
@@ -231,6 +334,12 @@ Both peers advertise *and* browse, so both may call `connect()` at nearly the sa
 two TCP connections can exist between the same pair. Exactly one must survive
 ([ADR-015](DECISIONS/ADR-015-duplicate-connection-resolution.md)).
 
+**Scope.** The rule compares two connections **from the same identity** — the same claimed
+`peer_id` *and* the same `identity_spki_sha256` proved by the certificate — and nothing else.
+Connections from different identities are never resolved against each other; a newer connection in
+the same direction from the same identity replaces the older, which is closed with
+`BYE { reason: "duplicate_connection" }` ([ADR-015 Amendment A3](DECISIONS/ADR-015-duplicate-connection-resolution.md)).
+
 **The rule.** Once both `conn_tiebreak` values are known on a connection (i.e. after
 `HELLO`/`HELLO_ACK`):
 
@@ -252,10 +361,12 @@ both connections and therefore reach the same verdict with no extra round trip.
 
 | Situation | Behaviour |
 |---|---|
-| Second connection's HELLO exchange completes while the peer is still in `CONNECTING` | Apply the rule. The loser receives `BYE { reason: "duplicate_connection" }`, then TLS `close_notify`, then FIN. The winner proceeds to `CAPABILITIES`. |
+| Second connection's HELLO exchange completes while the peer is still in `CONNECTING` | Apply the rule. The loser receives `BYE { reason: "duplicate_connection" }`, then the connection is closed: iOS sends TLS `close_notify`, then FIN; Android shuts the TCP send direction down first and sends FIN without `close_notify`, so that a close never waits on a peer that stopped reading ([ADR-012 Amendment A6](DECISIONS/ADR-012-spki-peer-identity.md), [ADR-007 Amendment A3](DECISIONS/ADR-007-control-channel-over-tcp-tls.md)). Either is a close to every reader. The winner proceeds to `CAPABILITIES`. |
 | `conn_tiebreak` values are byte-identical (probability 2⁻¹²⁸) | Both sides close **both** connections, regenerate `conn_tiebreak`, wait 500–1500 ms jittered, retry. |
 | A new inbound connection arrives from a peer whose session has already reached `CONNECTED` | Rejected immediately with `ERROR { code: "session_already_active", fatal: true }` and closed. No HELLO processing, no state change, no effect on the live session. |
-| A new inbound connection arrives while in `RECONNECTING` | Treated as a normal reconnect attempt and subject to the rule above; whichever connection survives resumes the existing `session_id`. |
+| A new inbound connection arrives while in `RECONNECTING` | Treated as a normal reconnect attempt and subject to the rule above; whichever connection survives resumes the existing `session_id`. Only the identity that authenticated earlier in this discovery session, still trusted by its stored pin, may reconnect; any other identity is refused with `ERROR { code: "untrusted_peer", fatal: true }` after `HELLO` and is never offered pairing ([ADR-030 §2](DECISIONS/ADR-030-unauthenticated-connection-admission.md)). |
+| A connection arrives while the only session is an **unconfirmed pairing** (§4.5) | From a peer whose stored pin matches: it takes the slot; the pairing ends with `ERROR { code: "session_already_active", fatal: true }` and its code disappears from the screen. From the same identity as the pairing: a duplicate, as above. From any other unknown identity: refused with `session_already_active` — one pairing at a time (ADR-030 §3). A `HELLO` the handshake itself refuses in this state (malformed, `pin_mismatch`, `certificate_invalid`, …) is answered with its `ERROR` and closed **without** a state change: its `HELLO` ran only to find out whether it may take the slot (ADR-030 Amendment A1). Local behaviour; no wire change. |
+| Any inbound connection whose `HELLO` the handshake refuses, in any state | Answered with its `ERROR` and closed. It never changes local session state, and the local user is alerted at most once per discovery session for it — `pin_mismatch` counted separately and never hidden by another alert ([ADR-012 Amendment A3](DECISIONS/ADR-012-spki-peer-identity.md)). A refusal of a connection this phone **dialled** is the user's own attempt failing and is surfaced as before. Local behaviour; no wire change. |
 
 **Invariants this produces**
 
@@ -474,8 +585,13 @@ A                                                                  B
 ```
 
 - On success each side persists `{ peer_id, identity_spki_sha256, display_name, paired_at, last_seen_at }` — the **trusted peer record**. `identity_spki_sha256` is the pin. Only then does the session leave `PAIRING`, and it does so **on this same connection** — a second handshake would produce a second exporter, so the code the users compared would no longer bind the session in use.
-- Rate limit: 3 pairing attempts per minute per remote address; on failure, close the connection. There is **no pairing timeout** in v1: two people comparing digits on two screens have no defensible deadline, and an invented one would be a way to end a security check without an answer.
+- Rate limit: 3 pairing attempts per minute per remote address — a sliding 60 s window; an attempt is counted when the six digits are about to be shown, a refused attempt is not counted, and a trusted reconnect is never an attempt. A fourth attempt inside the window is answered `ERROR { code: "pairing_rate_limited", fatal: true }` and closed ([ADR-030 §2](DECISIONS/ADR-030-unauthenticated-connection-admission.md)).
+- Deadline: **120 s** from the code appearing. A pairing neither user has answered by then fails as a refusal does — `ERROR { code: "pairing_rejected", fatal: true }`, nothing persisted, a deliberate close. v1 previously had **no** pairing timeout, on the grounds that two people comparing digits have no defensible deadline; that left an unattended prompt from any host on the network holding the one session slot for ever, and 120 s is twenty times what comparing six digits takes (ADR-030 §3 records the options).
+- Pairing is offered only while this discovery session has authenticated nobody. Once a peer has passed the trust gate, the session belongs to that identity until it ends (§4.2).
+- **Explicit pairing mode.** A phone that already has a trusted-peer record offers pairing to an identity with no stored pin **only** while its user has explicitly opened pairing mode ("Pair a new phone"); otherwise that identity is answered `ERROR { code: "untrusted_peer", fatal: true }` after `HELLO` and closed. Pairing mode admits one pairing and closes when it succeeds or fails, on any authentication, on Cancel, after 120 s, and whenever discovery restarts. A phone with no trusted-peer record pairs exactly as above, with no extra step. Pairing mode never touches a stored pin: a known `peer_id` with a different key is still `pin_mismatch` ([ADR-030 Amendment A2](DECISIONS/ADR-030-unauthenticated-connection-admission.md)). Local behaviour; no wire change.
 - On failure — either user refuses, a `PAIR_*` frame's advertised identity contradicts the certificate, a frame is malformed, or the exporter is unavailable — **nothing is persisted**, both sides drop the code, and the connection is closed as a *deliberate* end (not a link loss), so §10's reconnect ladder cannot silently re-offer a pairing someone just refused. A peer that refuses sends `ERROR { code: "pairing_rejected", fatal: true }` first; the receiver surfaces the peer's `code` to its user **only** if it is one of §4.6's defined codes, and otherwise reports `pairing_rejected`. A remote peer must not be able to choose the text of a security message.
+- **`display_name` is untrusted text** ([ADR-012 Amendment A5](DECISIONS/ADR-012-spki-peer-identity.md), SEC-009). A receiver sanitises `PAIR_REQUEST.display_name` before it reaches the prompt, the trusted-peer record or a log line, and again when a stored record is read: line breaks, tabs and Unicode space separators become one space; C0/C1 controls, every bidirectional control, invisible format characters, Hangul fillers, interlinear annotation, the tag block and U+FFFE/U+FFFF are removed (ZWJ/ZWNJ are kept); the result has single inner spaces and no leading/trailing space, and is at most **64 Unicode scalar values** counted as received (a longer name keeps 63 and ends in "…"). **No Unicode normalisation is applied** ([ADR-012 Amendment A7](DECISIONS/ADR-012-spki-peer-identity.md)): every scalar that survives is kept, in order, so the result depends on no platform's Unicode tables and sanitising it again changes nothing. The rule is pinned by `vectors/display-name/`. The name is shown as *reported by the other phone* and is **never** an authentication, authorisation or pairing input. `PAIR_REQUEST` is the only message that carries one: `HELLO` no longer does (§4.1, SEC-008), and a receiver ignores the `HELLO.display_name` an older v1 build still sends. Only the initiator of the surviving connection sends `PAIR_REQUEST`, so only the acceptor learns a name. The initiator's trusted peer record stores the acceptor's `peer_id` as its `display_name` (STATUS problem 165; unchanged by SEC-008, because the `HELLO` name was never read). Local behaviour; no wire change.
+- **Forgetting a trusted peer** ([ADR-012 Amendment A4](DECISIONS/ADR-012-spki-peer-identity.md), SEC-007) removes its record — the pin first, persisted second, a failed write reported to the user — and ends whatever it still holds: an authenticated connection with `BYE { reason: "user_ended" }` and a local deliberate end (its authentication generation, and with it every bulk token, retires), or — through the user-ended teardown — a reconnecting session it owns. A connection whose pin was decided before the forget is refused `untrusted_peer` at promotion. Afterwards that `peer_id` is an unknown identity: §4.5 pairing — with pairing mode if another record is stored — is the only way back, and writes a fresh pin only after both users confirm. Local behaviour; no wire change.
 - The **TLS exporter secret** binds the code to this specific TLS session and to both certificates. A man-in-the-middle terminates two distinct TLS sessions and therefore cannot produce matching codes on the two screens. This is what makes the confirmation a real check rather than theatre.
 
 #### 4.5.1 The six-digit SAS — exact construction
@@ -603,6 +719,29 @@ pin.* Nothing else is pinned.
 `BYE { reason }` is a clean teardown ⇒ `ENDING`, and suppresses the reconnect logic — a
 deliberate `BYE` must not trigger an automatic reconnect attempt. Reasons: `user_ended`,
 `app_backgrounded_out`, `duplicate_connection` (§4.2), `shutdown`.
+
+**A sent `BYE` is a courtesy, never a precondition** ([ADR-012 Amendment A6](DECISIONS/ADR-012-spki-peer-identity.md),
+Phase 4A N2). A peer that has stopped reading can postpone a write indefinitely, so the sender
+offers its own `BYE` for at most **1 s** (`BYE_FLUSH_DEADLINE_MS` / `byeFlushDeadlineMs`) — not cut short
+by the local teardown the `BYE` itself starts — and then closes the connection whether or not the frame was
+taken. A reading peer can also miss it when other frames are queued ahead of it (a manifest burst over a
+slow link); it then sees the close. When a trusted peer is revoked (SEC-007)
+its authority ends locally **before** the `BYE` is offered; nothing the local end does waits on the
+peer reading. A peer that never receives the `BYE` sees the connection close instead, and its own
+link-loss handling applies; against a revoked peer that reconnect is refused at the trust gate.
+No wire change: the frame, its fields and its reasons are unchanged.
+
+**Local session termination never depends on the peer** ([ADR-031](DECISIONS/ADR-031-local-termination-never-waits-on-the-peer.md),
+STATUS §4 problem 158). When the local user ends a session (`BYE user_ended`/`shutdown`), the sender
+first retires its own authority — synchronously, before anything can wait: the authenticated
+connection's writes still waiting on the peer are abandoned, nothing new may be written as that
+session, every frame read afterwards is refused as unauthenticated, transfer authorisation (bulk
+tokens) stops validating, no reconnect may reactivate it, and its microphone capture is released
+without waiting on any write. Only then is the `BYE` offered, under the same 1 s bound, in parallel with
+the local teardown. Consequently the voice plane's own `VOICE_STATE { state: "closed" }` is **not** sent
+when a session ends this way — the `BYE` carries the ending, and §7.8's `BYE` row tears down the
+peer's voice. Ending a session is not revoking a peer: the trusted-peer record is untouched. No wire
+change.
 
 ---
 
@@ -737,6 +876,16 @@ Estimator, outlier rejection and the EWMA are specified in
 `t1` unchanged, and report receive and send instants separately.** Collapsing `t2`/`t3` into one
 timestamp would fold the responder's processing delay into the offset estimate — which is
 precisely the error the four-timestamp form exists to cancel.
+
+**A `PONG` is evidence only of the `PING` it answers** ([ADR-031 §3](DECISIONS/ADR-031-local-termination-never-waits-on-the-peer.md),
+STATUS §4 problem 158). The receiver of a `PONG` refreshes §1's keepalive liveness, feeds its RTT window
+and completes a waiting clock sample **only** when the echoed `t1_mono_us` matches a `PING` it sent **on
+this connection** within the last **6 s**, and it consumes the match: an unsolicited, duplicate,
+replayed, stale or other-connection `PONG` proves nothing and is dropped (and counted). The 6 s is held
+whether or not the sender's own wait for that answer (2 s keepalive, 3 s clock burst) has already timed
+out, so a slow-but-live link still proves itself. A sender never puts the same `t1` on two `PING`s in
+flight. Nothing on the wire changes — this is why §6 has always required `t1` to be echoed unchanged —
+and the rule is pinned on both platforms by `protocol/vectors/keepalive/`.
 
 `METRICS` (every 10 s, diagnostics only — FR-023):
 
@@ -1049,7 +1198,7 @@ one voice session per control session, and exactly one owner of it.
 | control reconnect succeeds, returning to `RIDE_ACTIVE` | voice is rebuilt as a **fresh negotiation** with a new `voice_session_id`. A stale ICE candidate or answer from before the loss cannot apply (§7.2) |
 | `BYE` | media torn down as above, and not rebuilt. `BYE` leads to `ENDING`, which is the state that releases the audio session (ARCHITECTURE §3 rule 3) |
 | pairing or security failure | voice can never have been alive: the trust gate never opened, so no `VOICE_*` frame was ever accepted (§7.1) |
-| `ENDING` | ARCHITECTURE §3 rule 3 — this is the only state that releases the audio session |
+| `ENDING` | ARCHITECTURE §3 rule 3 — this is the only state that releases the audio session. When this side's user ends the session, its control authority is retired **first** (§4.6, ADR-031), so the stop's own `VOICE_STATE { closed }` is refused locally rather than written, and capture release never waits on the peer reading |
 
 A **deliberate** teardown — End Voice, or `ENDING` — releases the local audio track, the remote
 track, the peer connection, the ICE state, the capture device and the audio-session configuration,
@@ -1274,11 +1423,13 @@ entries still awaiting a `content_hash` contribute meaningfully.
 3. A page bearing an unexpected `manifest_id`, or a `manifest_revision` different from the one in `MANIFEST_BEGIN`, is `ERROR/manifest_sequence_error`.
 4. At `MANIFEST_END`, the receiver checks `page_count`, `total_entries`, `total_removed` **and** the digest against what it actually staged. Any mismatch ⇒ `ERROR/manifest_digest_mismatch`, staging discarded.
 5. **Atomic swap only on full validation.** Exactly as with file transfer (§8.2), nothing partial is ever promoted.
-6. `MANIFEST_PAGE_TIMEOUT` = 10 s between consecutive frames of an open synchronisation. On expiry: discard staging, `ERROR/manifest_incomplete`, and retry once after 2 s; a second failure surfaces "catalogue not synchronised" in the UI and leaves the previous manifest in force.
+6. `MANIFEST_PAGE_TIMEOUT` = 10 s between consecutive frames of an open synchronisation. On expiry: discard staging, `ERROR/manifest_incomplete`, and retry once after 2 s; a second failure surfaces "catalogue not synchronised" in the UI and leaves the previous manifest in force. The deadline is armed when a synchronisation opens, re-armed **only by a frame that advances it** (a `MANIFEST_PAGE` that staged something) — never by a frame that changes nothing, such as a `MANIFEST_ABORT` naming another `manifest_id` — and released whenever it ends; on expiry the staging is freed and a late `MANIFEST_END` commits nothing ([ADR-013 Amendments A1 and A2](DECISIONS/ADR-013-paginated-manifest-sync.md)). **As implemented, neither the `ERROR` frame nor the retry is sent**: the receiver ends the synchronisation locally and a fresh `MANIFEST_REQUEST` follows the next authentication. The same holds for every receiver-side failure in rules 2–4 and 11 — the `manifest_*` error codes above describe the outcome and are not currently emitted on the wire. Tracked as a reliability gap (STATUS §4 problem 157), not a security one: no partial state is ever promoted either way.
 7. Control-plane loss mid-synchronisation ⇒ staging discarded. Manifest sync restarts from a fresh `MANIFEST_REQUEST` after reconciliation (§10). Staging is in-memory and session-scoped; it is never written to disk.
 8. At most **one** synchronisation is open per direction. A `MANIFEST_BEGIN` arriving while one is open implicitly aborts the open one (staging discarded) and starts the new one.
 9. `MANIFEST_ABORT { manifest_id, reason }` is valid from the sender at any time — the receiver discards staging silently and keeps the previous manifest. Reasons: `library_changed`, `page_oversize`, `cancelled`, `internal`.
 10. Restarting is always safe and always from the beginning. There is no partial-manifest resume in V1, and `manifest_id` being fresh per attempt is what makes a restart unambiguous.
+11. **Staging is bounded as it fills** ([ADR-013 Amendments A1 and A2](DECISIONS/ADR-013-paginated-manifest-sync.md), SEC-012). A page that carries no entry and no removal, that would stage more entries than `total_entries` or more removals than `total_removed`, or that arrives after as many pages as items were announced, is `ERROR/manifest_sequence_error` on arrival — not at `MANIFEST_END`. (A sender never emits an empty page: it closes a page only when the next entry would not fit, and a manifest with nothing to send has `page_count: 0`.) A receiver stages at most **50 000** announced items (`total_entries + total_removed`, refused at `MANIFEST_BEGIN`) and at most **32 MiB** of staged cost (64 bytes per item plus the UTF-8 length of its strings). The staged cost is an accounting of metadata, **not** a measure of process memory; what it bounds in memory is recorded in ADR-013 Amendment A2. Exceeding either aborts with the local reason `manifest_resource_limit`, which is never sent; the previous manifest stays in force. Pinned by `vectors/manifest-paging-errors/`.
+12. **A synchronisation has 300 s in all** (`MANIFEST_SYNC_TIMEOUT`, [ADR-013 Amendment A2](DECISIONS/ADR-013-paginated-manifest-sync.md), Phase 4A P4), from the `MANIFEST_BEGIN` that opened it, never re-armed. Rule 6 alone bounds the gap between frames, not their number: one item every 9.9 s kept a 50 000-item synchronisation open for ≈139 h. A sender builds its pages first and sends them back to back, so the largest manifest a receiver will stage needs about 4.5 min even at a sustained 1 Mbit/s. On expiry the receiver behaves exactly as for rule 6.
 
 **Deltas respect the same limits.** A delta is paginated by exactly the same rules; a
 1 000-track library edit produces multiple `MANIFEST_PAGE` frames, not one oversized one. A
@@ -1315,7 +1466,12 @@ connection. It binds the bulk connection to the authorised request so that TLS a
 only thing standing between a peer and arbitrary file reads. **Never logged.**
 
 The bulk connection is pinned to the same `identity_spki_sha256` as the control connection; a
-bulk connection presenting a different SPKI is closed before the token is read.
+bulk connection presenting a different SPKI is closed before the token is read. A connection that
+passes SPKI must present its token within **5 s**. A connection refused for any of these reasons —
+or one that never completes TLS — is closed **and the provider keeps accepting**, until the
+authorised connection arrives, the token's 30 s deadline passes, or the token can no longer authorise
+anything (consumed, superseded generation, expired). One bad connection never ends the transfer
+([ADR-023 Amendment A7](DECISIONS/ADR-023-bulk-transfer-session-binding.md), ADR-030 §5).
 
 Explicit `chunk_index` in every frame is what leaves the door open for resume: a future
 `TRANSFER_OFFER` may include `have_chunks[]` and the provider sends only the gaps. Resume is out
@@ -1331,6 +1487,16 @@ Integrity, per REQUIREMENTS §11 — the receiver:
 
 Hashing the file as written, rather than the bytes as received, is the point: it catches
 truncated writes and disk-full conditions, not just network corruption.
+
+**Admission and byte budget** ([ADR-023 Amendment A8](DECISIONS/ADR-023-bulk-transfer-session-binding.md),
+SEC-012). Before the `.part` is opened the requester checks, in order: `size_bytes` within
+0…2 GiB; the requested `content_hash` has the manifest entry the download was requested from; the
+offer's `size_bytes` equals that entry's `size_bytes`; free space is readable; free space ≥
+`size_bytes` + 256 MiB. Any refusal writes nothing and answers `TRANSFER_CANCEL { reason: "error" }`.
+While receiving, a chunk that would take the running total past `size_bytes` is refused before it is
+written and the transfer fails; a write that fails (a full disk included) ends the transfer at once.
+The `.part` is deleted on every failure. Pinned by `vectors/transfer-admission/`. Local behaviour; no
+wire change.
 
 `TRANSFER_CANCEL { transfer_id, reason }` is valid from either side at any time; both drop the
 bulk connection and the requester deletes its `.part`.
@@ -1427,7 +1593,14 @@ incompatibility a laptop-side test failure instead of a roadside mystery
 
 | File | Asserts |
 |---|---|
-| `envelope/*.json` | encode/decode round-trip, unknown-field tolerance, unknown-type tolerance, oversize rejection (262 144 + 1), malformed rejection |
+| `envelope/*.json` | encode/decode round-trip, unknown-field tolerance, unknown-type tolerance, oversize rejection (262 144 + 1), malformed rejection, and `MAX_JSON_NESTING_DEPTH` (§1): the deepest real frame accepted, arrays and objects at the limit accepted and one past it refused, the limit applied to an unknown envelope field, brackets inside strings and an escaped backslash before a closing quote, 100 000 / 40 000 / unbalanced-200 000 nesting refused without a crash, and a UTF-16 body refused, including one that hides 501 levels behind U+5C22 |
+| `hex-identifiers/*.json` | every hex identifier kind (§2's "hexadecimal means ASCII"): canonical, boundary, uppercase, length, fullwidth digit / lowercase / uppercase, Arabic-Indic digit and combining-mark values ⇒ valid or not |
+| `ulid-identifiers/*.json` | every ULID identifier kind (§2's "ULIDs mean ASCII too": `manifest_id`, `transfer_id`, `queue_item_id`, and `TRANSFER_OFFER`'s `transfer_id` through the codec): canonical and boundary values ⇒ valid; lowercase, I/L/O/U, wrong length, trailing LF, CRLF, fullwidth, look-alike, combining-mark, NUL, space and U+212A KELVIN SIGN values ⇒ refused |
+| `hello/*.json` | §4.1's `HELLO` shape (SEC-008, [ADR-012 Amendment A9](DECISIONS/ADR-012-spki-peer-identity.md)): the exact five-field `HELLO` and six-field `HELLO_ACK` field sets, the four device-metadata fields that must never be sent, exact `HELLO` payloads for fixed inputs, and the acceptor's verdict and `HELLO_ACK` on 22 incoming `HELLO`s — current and **legacy** (still carrying `display_name`/`platform`/`os_version`/`app_version`, partially or with hostile values) peers decided identically for unknown, trusted and pin-mismatched identities, the advisory SPKI absent/mismatched/malformed, and every malformed identifier refused before any `HELLO_ACK`. Replayed through each platform's production handshake over a real loopback socket |
+| `display-name/*.json` | §4.5's display-name rule ([ADR-012 Amendments A5 and A7](DECISIONS/ADR-012-spki-peer-identity.md)): raw name ⇒ sanitised name, compared scalar by scalar — removals, space mapping, collapse and trim, the 64-scalar limit, and no Unicode normalisation |
+| `transfer-admission/*.json` | §8.2's local admission of an offered file and the receive byte budget ([ADR-023 Amendment A8](DECISIONS/ADR-023-bulk-transfer-session-binding.md)) |
+| `keepalive/*.json` | §6's `PONG` correlation ([ADR-031 §3](DECISIONS/ADR-031-local-termination-never-waits-on-the-peer.md)), step by step: a held `PING` matched once and its duplicate refused, unsolicited and near-miss `t1`s refused without consuming anything, a late answer inside 6 s accepted and one microsecond past it refused, same-microsecond `t1`s bumped, out-of-order answers, a connection boundary forgetting everything, expiry and the 32-entry bound. Not a wire message — pinned because both phones must accept exactly the same answers as liveness |
+| `connection-admission/*.json` | ADR-030's local admission rules, step by step: §4.5's pairing rate limit (sliding window, a refusal not recorded, independent addresses, eviction when full), the unauthenticated-connection bound (8 total, 2 per address, release), the pre-authentication frame budget (16), explicit pairing mode's permission and window (ADR-030 Amendment A2), and which refused handshakes reach the user's screen (ADR-012 Amendment A3). Not wire messages — pinned because both phones must refuse, and alert, exactly the same things |
 | `clock/*.json` | given 11 `(t1,t2,t3,t4)` samples with injected outliers ⇒ expected offset/rtt/jitter |
 | `drift/*.json` | ARCHITECTURE §7.3's ladder as `(state, drift, route_state) -> (action, state)`: the 24/25/119/120/121/1999/2000/2001 boundaries in both signs, plus whole series where hysteresis, the 3-seeks-in-60 s budget and route-transition suspension become visible at all |
 | `queue/*.json` | §9's queue algebra as whole mutation sequences ⇒ expected queue, `current_index` and revision, including every no-op that must **not** advance the revision, duplicate-track entries under distinct ids, snapshot adoption, and the 1 000-item cap |

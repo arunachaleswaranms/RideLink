@@ -90,6 +90,21 @@ class BulkTokenTable(
     }
 
     /**
+     * Whether some connection could still be authorised for [transferId] — an entry exists, is
+     * unconsumed, belongs to [currentGeneration] and is inside its TTL (ADR-030 §5). Read-only: it
+     * neither consumes nor removes anything. [BulkTransportManager.serve] keeps accepting after a
+     * refused connection only while this holds, so a transfer that can no longer succeed ends at
+     * once instead of waiting out its deadline.
+     */
+    fun isAuthorizable(
+        transferId: TransferId,
+        currentGeneration: Long,
+    ): Boolean {
+        val entry = entries[transferId] ?: return false
+        return !entry.consumed && entry.generation == currentGeneration && monotonicNowUs() - entry.mintedAtMonoUs <= TTL_US
+    }
+
+    /**
      * ADR-023 Amendment A5 — drops [transferId]'s entry outright, so a token that was minted and
      * put on the wire in a `TRANSFER_OFFER` but never consumed cannot authorise anything after the
      * transfer it belonged to has been explicitly cancelled. Without this, an offer the peer just

@@ -62,6 +62,11 @@ object SessionGate {
             // PAIRING for DISCOVERING and the coordinator raises a security alert alongside.
             is ControlEvent.HandshakeRefused -> pairingEnded(status)
 
+            // ADR-012 Amendment A3: a refusal of a connection that merely *reached* this phone is
+            // something any host on the Wi-Fi can cause, so it never moves the session — not out of
+            // PAIRING (this phone's own dial may still be in flight), not out of RECONNECTING, never.
+            is ControlEvent.UnsolicitedHandshakeRefused -> null
+
             is ControlEvent.LinkLost -> linkLost(event.reason, status)
 
             // ARCHITECTURE §3 rule 6: passed to the FSM so the no-op is *recorded* as one, rather
