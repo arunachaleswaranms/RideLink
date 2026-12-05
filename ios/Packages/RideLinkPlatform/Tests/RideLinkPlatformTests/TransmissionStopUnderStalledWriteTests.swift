@@ -171,13 +171,16 @@ final class TransmissionStopUnderStalledWriteTests: XCTestCase {
         // The peer reads again: the parked sends complete and the consumer resumes and catches up.
         writer.cancel()
         let socket = rig.live.peerSocket
+        // Read outside the task: Swift 6.3's region-based isolation checker (CI's Xcode 26.6) rejects a `Task`
+        // here that refers to `Self` (STATUS §4 problem 174).
+        let voiceId = Self.voiceId
         let mutedAnnounced = TerminationHarness.Counter()
         let reader = Task {
             while true {
                 guard case .frame(let envelope, _) = await socket.readFrame() else { return }
                 guard envelope.type == "VOICE_STATE",
                       case .parsed(.state(let id, _, let micMuted, _)) = VoiceSignalCodec.parse(type: envelope.type, payload: envelope.payload),
-                      id?.value == Self.voiceId, micMuted else { continue }
+                      id?.value == voiceId, micMuted else { continue }
                 mutedAnnounced.increment()
             }
         }

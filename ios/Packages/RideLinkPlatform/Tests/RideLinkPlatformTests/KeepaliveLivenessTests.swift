@@ -91,12 +91,16 @@ final class KeepaliveLivenessTests: XCTestCase {
         let t1 = Int64(first.get)
         let seq = SeqCounter()
         try await live.peerSocket.writeFrame(Self.pong(live, seq: seq, t1: t1)) // one genuine answer…
-        let socket = live.peerSocket
+        // Plain values only: Swift 6.3's region-based isolation checker (CI's Xcode 26.6) rejects a `Task`
+        // here that captures `live` and refers to `Self` (STATUS §4 problem 174). Same frame as `pong(_:seq:t1:)`.
+        let socket = live.peerSocket, peerId = live.peer.peerId, sessionId = live.sessionId
         let replays = TerminationHarness.Counter()
         let replayer = Task {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 500_000_000)
-                try? await socket.writeFrame(Self.pong(live, seq: seq, t1: t1)) // …then the same one, again and again
+                try? await socket.writeFrame(ControlMessages.pong( // …then the same one, again and again
+                    localPeerId: peerId, sessionId: sessionId, seq: seq.nextSeq(),
+                    sentAtMonoUs: TerminationHarness.monotonic(), t1MonoUs: t1, t2MonoUs: 1000, t3MonoUs: 1000))
                 replays.increment()
             }
         }

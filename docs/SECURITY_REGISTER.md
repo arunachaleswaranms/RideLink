@@ -6,9 +6,10 @@ section. Keep it in step with them — a contradiction between this file and tho
 
 **Branch state (4 December 2026).** The security remediation was developed on `security/remediation-3a-5b3`
 (from `4104e81`, tip `9c6a564`) while `main` moved on independently. It is now **integrated** onto `origin/main`
-`d8cc554` on the local branch `security/integration-main` (STATUS top entry). That branch is **not pushed and
-not merged into `main`**. Its integration was independently reviewed on 5 December 2026 (final integration
-acceptance, STATUS top entry), which added one corrective commit; it still awaits pull-request approval.
+`d8cc554` on the branch `security/integration-main` (STATUS top entry), pushed on 5 December 2026 as **draft
+pull request #40 and not merged into `main`**. Its integration was independently reviewed on 5 December 2026
+(final integration acceptance), which added one corrective commit; the pull request's first CI run then needed
+one more, test only (STATUS §4 problem 174).
 `security/remediation-3a-5b3` is unchanged and keeps its original numbering.
 
 **Software verification** below means: the finding's regressions pass on the integrated tree, in the full

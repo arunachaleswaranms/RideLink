@@ -1,11 +1,14 @@
 package com.ridelink.network.control
 
 import com.ridelink.core.model.PeerId
+import com.ridelink.core.protocol.DecodeResult
+import com.ridelink.core.protocol.EnvelopeCodec
 import com.ridelink.core.security.ForgetOutcome
 import com.ridelink.core.security.InMemoryTrustedPeerStore
 import com.ridelink.core.security.TrustedPeerStore
 import com.ridelink.network.control.HostileHosts.PEER_HOST
 import com.ridelink.network.security.TestTlsSupport
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -19,6 +22,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.jupiter.api.Timeout
+import java.io.DataOutputStream
+import java.io.OutputStream
+import java.net.SocketException
 import java.util.Collections
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -36,9 +42,19 @@ import kotlin.test.assertTrue
  *
  * Every case here is a trusted phone, real TLS 1.3 and its real identity key, that completes `HELLO` and
  * then stops reading — what a forgotten phone running modified software does, and the case revocation
- * exists for. It floods `PING`s, so the phone under test answers with `PONG`s nobody collects until
- * its send path is full and its read loop is parked inside a blocked write. That state is detected,
- * not assumed: the flood itself stops once this phone stops reading.
+ * exists for. It floods `PING`s, and the phone under test's read loop parks inside the write of its
+ * `PONG` answer, holding that socket's write lock, until the socket is closed.
+ *
+ * That state is a **barrier, not an inference** ([PongWriteBarrier]). These cases used to fill the
+ * kernel's buffers with real `PONG`s and call the read loop parked once the flood had been quiet for
+ * 600 ms. On CI's Linux runner a quiet period turned out not to prove it: in one run a revocation had
+ * already returned when its retirement was first observed, and another case's revocation plus shutdown
+ * returned in 4 ms, where a stalled `BYE` takes its 1 s deadline — so the send path had not been
+ * blocked (why the flood went quiet is not established; STATUS §4 problem 174). The barrier makes the
+ * precondition explicit and deterministic: the first `PONG` blocks
+ * inside the socket's own write call — the same place a write to a peer that takes nothing blocks —
+ * and fails, as a closed socket's write does, once the socket is closed under it. That a real blocked
+ * kernel write ends when its socket closes is pinned separately (`BlockingWriteSemanticsTest`).
  *
  * Before the fix `revokePeer` wrote `BYE` **first**, with no deadline, so it never returned, the
  * forgotten phone stayed authenticated (`CONNECTED`, generation live, no `LinkLost`), and `shutdown()`
@@ -79,6 +95,48 @@ class NonCooperativeRevocationTest {
         }
     }
 
+    /**
+     * The phone under test's output, as seen through a peer that never drains it: everything passes through
+     * except the first `PONG`, whose write signals [parked] and then blocks — on the read loop, with the
+     * socket's write lock held — until that socket is closed, then fails as a closed socket's write does.
+     */
+    private class PongWriteBarrier private constructor(
+        private val socket: ControlSocket,
+        private val inner: OutputStream,
+    ) : OutputStream() {
+        val parked = CompletableDeferred<Unit>()
+
+        override fun write(b: Int) = inner.write(b)
+
+        override fun write(
+            b: ByteArray,
+            off: Int,
+            len: Int,
+        ) {
+            if (!parked.isCompleted && isPong(b.copyOfRange(off, off + len))) {
+                parked.complete(Unit)
+                while (!socket.isClosed) Thread.sleep(PARK_POLL_MS)
+                throw SocketException("Socket closed")
+            }
+            inner.write(b, off, len)
+        }
+
+        override fun flush() = inner.flush()
+
+        companion object {
+            /** Wraps [socket]'s private output stream, leaving its input — and so its read loop — alone. */
+            fun install(socket: ControlSocket): PongWriteBarrier {
+                val field = ControlSocket::class.java.getDeclaredField("output")
+                field.isAccessible = true
+                val barrier = PongWriteBarrier(socket, field.get(socket) as OutputStream)
+                field.set(socket, DataOutputStream(barrier))
+                return barrier
+            }
+
+            private fun isPong(frame: ByteArray): Boolean = (EnvelopeCodec.decode(frame) as? DecodeResult.Success)?.envelope?.type == "PONG"
+        }
+    }
+
     private fun scenario(block: suspend (CoroutineScope, MutableList<Throwable>) -> Unit) =
         runBlocking {
             val uncaught: MutableList<Throwable> = Collections.synchronizedList(mutableListOf())
@@ -115,29 +173,23 @@ class NonCooperativeRevocationTest {
         withTimeout(BOUND_MS) { sut.diagnostics.first { it.controlState == ControlState.CONNECTED } }
         val generation = assertNotNull(sut.liveAuthenticatedGeneration)
 
+        val barrier = PongWriteBarrier.install(assertNotNull(sut.activeSocket, "the authenticated connection"))
         val sent = AtomicInteger()
         val flooder =
             thread(isDaemon = true, name = "non-reading-peer") {
                 val seq = SeqCounter()
                 runCatching {
-                    while (true) {
+                    // Until this phone is parked in a `PONG` write: one `PING` suffices, and more only absorb
+                    // the moment the barrier is installed in.
+                    while (!barrier.parked.isCompleted) {
                         runBlocking { socket.writeFrame(ControlMessages.ping(peer.peerId, success.sessionId, seq.nextSeq(), 1, 1)) }
                         sent.incrementAndGet()
                     }
                 }
             }
-        // The flood stalls only once this phone has stopped reading, i.e. once its read loop is parked in
-        // a `PONG` write to a peer that takes nothing.
-        var last = -1
-        var stableMs = 0L
-        withTimeout(WEDGE_BOUND_MS) {
-            while (stableMs < STABLE_MS) {
-                delay(POLL_MS)
-                val now = sent.get()
-                stableMs = if (now == last) stableMs + POLL_MS else 0
-                last = now
-            }
-        }
+        // Signalled from inside the write: the read loop is parked in a `PONG` write that cannot finish
+        // before the socket is closed.
+        withTimeout(WEDGE_BOUND_MS) { barrier.parked.await() }
         assertEquals(ControlState.CONNECTED, sut.diagnostics.value.controlState, "the scenario needs a live session to revoke")
         assertEquals(generation, sut.liveAuthenticatedGeneration)
         val trusted = if (unwritable) store else sutPeer.trustedPeers
@@ -274,8 +326,8 @@ class NonCooperativeRevocationTest {
     private companion object {
         const val BOUND_MS = 10_000L
         const val WEDGE_BOUND_MS = 20_000L
-        const val STABLE_MS = 600L
         const val POLL_MS = 100L
+        const val PARK_POLL_MS = 1L
 
         /** Retirement does not wait on the network at all; this only absorbs scheduling. */
         const val RETIRE_BOUND_MS = 500L
