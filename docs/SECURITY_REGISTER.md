@@ -9,7 +9,9 @@ section. Keep it in step with them — a contradiction between this file and tho
 `d8cc554` on the branch `security/integration-main` (STATUS top entry), pushed on 5 December 2026 as **draft
 pull request #40 and not merged into `main`**. Its integration was independently reviewed on 5 December 2026
 (final integration acceptance), which added one corrective commit; the pull request's first CI run then needed
-one more, test only (STATUS §4 problem 174).
+one more, test only (STATUS §4 problem 174), and its second two more (problem 175, a pre-existing Android pairing
+frame-order defect that stored a `peer_id` for a display name — no pin, code or authentication effect; problem
+176, an iOS SEC-004 regression made decisive, no production defect).
 `security/remediation-3a-5b3` is unchanged and keeps its original numbering.
 
 **Software verification** below means: the finding's regressions pass on the integrated tree, in the full

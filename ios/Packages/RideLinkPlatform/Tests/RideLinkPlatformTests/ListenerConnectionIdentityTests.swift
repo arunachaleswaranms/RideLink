@@ -61,36 +61,130 @@ final class ListenerConnectionIdentityTests: XCTestCase {
 
     // MARK: - the listener itself, deterministically
 
-    /// Deadline D. Connection #1 fails at once and is freed. D/2 later #2 arrives — on the same
-    /// listener — and its handshake legitimately takes 0.8·D, inside its own deadline. #1's deadline
-    /// fires at D, while #2 is still handshaking. Before the fix #2 was cancelled in most rounds,
-    /// because it was usually allocated at #1's address and so shared #1's key.
+    /// A barrier a handshake waits on until the test opens it.
+    private final class Gate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var isOpen = false
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+
+        func wait() async {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                lock.lock()
+                if isOpen {
+                    lock.unlock()
+                    continuation.resume()
+                    return
+                }
+                waiters.append(continuation)
+                lock.unlock()
+            }
+        }
+
+        func open() {
+            lock.lock()
+            isOpen = true
+            let released = waiters
+            waiters = []
+            lock.unlock()
+            released.forEach { $0.resume() }
+        }
+    }
+
+    private static func deadlineFired(for id: UInt64, in ends: [ControlListener.HandshakeEndForTesting]) -> Bool {
+        ends.contains { if case .deadline(armedFor: id, _) = $0 { return true } else { return false } }
+    }
+
+    /// Deadline D. Connection #1 fails at once and is freed. D/2 later #2 arrives — on the same listener — and
+    /// its handshake is **held at a barrier** until #1's deadline has been observed to fire (the listener's
+    /// own record, not a sleep), then released. Before the fix (ADR-030 Amendment A3) #1's deadline cancelled
+    /// #2 in most rounds, because #2 was usually allocated at #1's address and so shared #1's key.
+    ///
+    /// STATUS §4 problem 176: this case used to give #2 a handshake of 0.8·D and so 80 ms to spare, and on
+    /// CI's runner it lost #2 in 2 of 12 rounds without saying how. Each round now says: #2 completed, was
+    /// ended by **#1's** deadline (the defect: always a failure), by its **own** deadline (a slow runner:
+    /// legitimate, reported, and allowed in at most half the rounds), or failed in transport (a failure).
     func testAFailedConnectionsDeadlineNeverCancelsTheNextConnectionsHandshake() async throws {
         let deadlineMs: Int64 = 400
         let rounds = 12
-        var lost = 0
-        for _ in 0 ..< rounds {
+        var completed = 0, ownDeadline = 0
+        var stale: [String] = [], transport: [String] = [], unsettled: [String] = []
+        for round in 0 ..< rounds {
             let calls = Counter()
+            let gate = Gate()
             let listener = try await ControlListener.bind(
                 parameters: .tcp,
                 handshakeDeadlineMs: deadlineMs,
                 handoffDeadlineMs: 5_000,
                 onAccepted: { _ in
                     if calls.next() == 1 { throw ControlTransportError.notReady } // #1 fails at once
-                    try await Task.sleep(nanoseconds: UInt64(deadlineMs) * 800_000) // #2: 0.8·D
+                    await gate.wait() // #2: until #1's deadline has fired
                 }
             )
+            listener.recordHandshakeEndsForTesting()
             let first = try HostileHosts.silentTcp(port: listener.localPort)
+            let firstFailed = await HostileHosts.eventually { listener.handshakeEndsForTesting.contains(.failed(0)) }
             try await Task.sleep(nanoseconds: UInt64(deadlineMs) * 500_000)
             let second = try HostileHosts.silentTcp(port: listener.localPort)
+            let firstDeadlineFired = await HostileHosts.eventually(boundMs: Int(deadlineMs) * 3) {
+                Self.deadlineFired(for: 0, in: listener.handshakeEndsForTesting)
+            }
+            gate.open()
             let accepted = try? await listener.accept(timeoutMs: Int(deadlineMs) * 3)
-            if accepted == nil { lost += 1 }
+            let ends = listener.handshakeEndsForTesting
             accepted?.close()
             listener.close()
             close(first)
             close(second)
+
+            let line = "round \(round): \(ends)"
+            guard firstFailed, firstDeadlineFired else {
+                unsettled.append(line)
+                continue
+            }
+            if ends.contains(where: { if case .deadline(let armedFor, ended: 1) = $0 { return armedFor != 1 } else { return false } }) {
+                stale.append(line)
+            } else if ends.contains(.deadline(armedFor: 1, ended: 1)) {
+                ownDeadline += 1
+            } else if ends.contains(.failed(1)) {
+                transport.append(line)
+            } else if ends.contains(.completed(1)), accepted != nil {
+                completed += 1
+            } else {
+                unsettled.append(line)
+            }
         }
-        XCTAssertEqual(lost, 0, "a handshake inside its own deadline was cancelled by an earlier connection's deadline in \(lost)/\(rounds) rounds")
+        print("P176-IOS stale-deadline rounds: \(rounds) — completed \(completed), own deadline \(ownDeadline), "
+            + "stale \(stale.count), transport \(transport.count), unsettled \(unsettled.count)")
+        XCTAssertEqual(stale, [], "an earlier connection's deadline ended the next connection's handshake")
+        XCTAssertEqual(transport, [], "the held handshake failed in transport, not by any deadline")
+        XCTAssertEqual(unsettled, [], "a round ended without a classified outcome")
+        XCTAssertGreaterThanOrEqual(completed, rounds / 2, "too few conclusive rounds: \(ownDeadline) of \(rounds) hit their own deadline")
+    }
+
+    /// The legitimate half of the same rule: a handshake that never finishes is ended by **its own** deadline,
+    /// exactly once, nothing is handed to `accept()`, and its completion afterwards is late and hands nothing.
+    func testAHandshakeThatNeverFinishesIsEndedByItsOwnDeadlineAndNothingIsHandedOver() async throws {
+        let deadlineMs: Int64 = 300
+        let gate = Gate()
+        let listener = try await ControlListener.bind(
+            parameters: .tcp, handshakeDeadlineMs: deadlineMs, handoffDeadlineMs: 5_000,
+            onAccepted: { _ in await gate.wait() })
+        listener.recordHandshakeEndsForTesting()
+        let socket = try HostileHosts.silentTcp(port: listener.localPort)
+        defer {
+            gate.open()
+            listener.close()
+            close(socket)
+        }
+        let handedOver = try? await listener.accept(timeoutMs: Int(deadlineMs) * 3)
+        XCTAssertNil(handedOver, "a handshake that never finished reached accept()")
+        XCTAssertEqual(listener.handshakeEndsForTesting, [.deadline(armedFor: 0, ended: 0)])
+        XCTAssertEqual(listener.failedHandshakesForTesting, 1)
+        gate.open()
+        let late = await HostileHosts.eventually { listener.handshakeEndsForTesting.contains(.late(0)) }
+        XCTAssertTrue(late, "the completion after the deadline was not recorded as late")
+        let afterLate = try? await listener.accept(timeoutMs: 100)
+        XCTAssertNil(afterLate, "a late completion handed a connection over")
     }
 
     /// The same listener after a connection whose handshake **outlived** its deadline and then

@@ -611,6 +611,32 @@ public final class ControlListener: @unchecked Sendable {
         queue.sync { failedHandshakes }
     }
 
+    /// For tests (STATUS §4 problem 176): how one connection's handshake stage ended, by lifecycle id — so a
+    /// regression can tell a stale deadline from the connection's own, from completion and from a failure.
+    enum HandshakeEndForTesting: Equatable, Sendable {
+        /// `onAccepted` returned inside the deadline.
+        case completed(UInt64)
+        /// `onAccepted` threw inside the deadline: the connection's own handshake or transport failure.
+        case failed(UInt64)
+        /// The deadline armed for `armedFor` fired and ended connection `ended` — `nil` when nothing was left.
+        case deadline(armedFor: UInt64, ended: UInt64?)
+        /// `onAccepted` finished after its connection had already been ended.
+        case late(UInt64)
+    }
+
+    /// Off unless a test turns it on: a production listener records nothing. Queue-confined.
+    private var handshakeEnds: [HandshakeEndForTesting]?
+
+    /// For tests: start recording `handshakeEndsForTesting`, before the first connection arrives.
+    func recordHandshakeEndsForTesting() {
+        queue.sync { handshakeEnds = [] }
+    }
+
+    /// For tests: every handshake stage that has ended since `recordHandshakeEndsForTesting()`, in order.
+    var handshakeEndsForTesting: [HandshakeEndForTesting] {
+        queue.sync { handshakeEnds ?? [] }
+    }
+
     private static func address(of connection: NWConnection) -> String {
         if case .hostPort(let host, _) = connection.endpoint { return "\(host)" }
         return "unknown"
@@ -631,7 +657,7 @@ public final class ControlListener: @unchecked Sendable {
         // The deadline on the whole handshake, whatever `onAccepted` does internally. It names this
         // connection's id, never an identity a later connection could inherit.
         queue.asyncAfter(deadline: .now() + .milliseconds(Int(handshakeDeadlineMs))) { [weak self] in
-            self?.finishHandshake(id, succeeded: false)
+            self?.finishHandshake(id, succeeded: false, byDeadline: true)
         }
         let onAccepted = self.onAccepted
         Task { [weak self] in
@@ -652,8 +678,13 @@ public final class ControlListener: @unchecked Sendable {
 
     /// On `queue`. Whichever of the handshake and its deadline finishes first decides; the other is
     /// a no-op because the entry is gone — and, the id never being reused, it stays gone.
-    private func finishHandshake(_ id: UInt64, succeeded: Bool) {
-        guard let pending = handshaking.removeValue(forKey: id) else { return }
+    private func finishHandshake(_ id: UInt64, succeeded: Bool, byDeadline: Bool = false) {
+        guard let pending = handshaking.removeValue(forKey: id) else {
+            handshakeEnds?.append(byDeadline ? .deadline(armedFor: id, ended: nil) : .late(id))
+            return
+        }
+        handshakeEnds?.append(
+            byDeadline ? .deadline(armedFor: id, ended: pending.id) : succeeded ? .completed(pending.id) : .failed(pending.id))
         guard succeeded, !isCancelled else {
             failedHandshakes += 1
             pending.connection.close()
