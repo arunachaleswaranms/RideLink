@@ -1003,7 +1003,6 @@ class ControlSessionManager(
      *   socket is then closed) or [lifetime] had already ended (STATUS §4 problem 167: no prompt, no
      *   `PairingRequired` and no deadline for a lifetime End Session retired; End Session is closing the socket).
      */
-    @Suppress("ReturnCount") // one early-out per reason the pairing is not under way: retired, failed closed, or ended
     private suspend fun beginPairing(
         candidate: DuplicateConnectionArbiter.Candidate,
         lifetime: ListeningLifetime,
@@ -1017,6 +1016,22 @@ class ControlSessionManager(
                 trustedPeers = trustedPeers,
                 nowEpochSeconds = nowEpochSeconds,
             )
+        // Whatever happens below, a `PAIR_CONFIRM` waiting on this exchange's `PAIR_REQUEST` is released.
+        try {
+            return beginPairingOn(socket, candidate, exchange, lifetime)
+        } finally {
+            exchange.markPairRequestWritten()
+        }
+    }
+
+    /** [beginPairing]'s body; the caller releases a waiting `PAIR_CONFIRM` however this returns. */
+    @Suppress("ReturnCount") // one early-out per reason the pairing is not under way: retired, failed closed, or ended
+    private suspend fun beginPairingOn(
+        socket: ControlSocket,
+        candidate: DuplicateConnectionArbiter.Candidate,
+        exchange: PairingExchange,
+        lifetime: ListeningLifetime,
+    ): Boolean {
         val sas6 = socket.security?.deriveSas6()
         val step =
             lifetime.ifLive {
@@ -1038,8 +1053,12 @@ class ControlSessionManager(
             failPairing(socket, step.code)
             return false
         }
-        // The one write, outside the fence: End Session never waits on the network.
-        if (socket.isInitiator) sendPairRequest(socket)
+        // The one write, outside the fence: End Session never waits on the network. The prompt is already up, so
+        // the user's answer may be under way; its `PAIR_CONFIRM` waits for this write (problem 175).
+        if (socket.isInitiator) {
+            lifecycleProbe?.invoke(LifecycleProbe.PAIR_REQUEST_WRITE)
+            sendPairRequest(socket)
+        }
         return activeSocket === socket
     }
 
@@ -1108,12 +1127,15 @@ class ControlSessionManager(
     ) {
         when (step) {
             PairingExchange.Step.Wait -> Unit
-            PairingExchange.Step.SendPairConfirm ->
+            PairingExchange.Step.SendPairConfirm -> {
+                // PROTOCOL §4.5: never ahead of this exchange's own `PAIR_REQUEST` (problem 175).
+                exchange.awaitPairRequestWritten()
                 runCatching {
                     socket.writeFrame(
                         ControlMessages.pairConfirm(localPeerId, activeSessionId, seqCounter.nextSeq(), monotonicNowUs(), true),
                     )
                 }
+            }
             PairingExchange.Step.SendPairResultAccepted -> {
                 runCatching {
                     socket.writeFrame(

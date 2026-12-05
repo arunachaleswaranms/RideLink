@@ -75,4 +75,10 @@ internal enum class LifecycleProbe {
      * (the pairing-completion ownership regressions, ADR-031 Amendment A2).
      */
     PAIRING_DECISION,
+
+    /**
+     * The initiator's `PAIR_REQUEST` about to be written — after its prompt is published, outside every fence
+     * (STATUS §4 problem 175's ordering regression).
+     */
+    PAIR_REQUEST_WRITE,
 }

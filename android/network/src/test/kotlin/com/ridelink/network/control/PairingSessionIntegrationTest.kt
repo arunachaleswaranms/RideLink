@@ -12,6 +12,9 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
@@ -184,6 +187,69 @@ class PairingSessionIntegrationTest {
             // continue on that same socket rather than dial a fresh one.
             assertEquals(listOf(1, 1), dials(), "pairing must not open a second TLS connection")
         }
+
+    /**
+     * STATUS §4 problem 175. PROTOCOL §4.5 puts the initiator's `PAIR_REQUEST` ahead of its `PAIR_CONFIRM`, but
+     * the prompt is on screen before `PAIR_REQUEST` is written (outside the lifetime's fence) and the user's
+     * answer is written by another coroutine. A confirm fast enough to take the socket first made the acceptor
+     * settle on `PAIR_CONFIRM` with no name — it stored the initiator's `peer_id` — and drop the late
+     * `PAIR_REQUEST`. CI caught it once in the case above (`9e9438d`; locally 9 of 700 rounds).
+     *
+     * Deterministic: the initiator's `PAIR_REQUEST` is held at [LifecycleProbe.PAIR_REQUEST_WRITE] while both
+     * users confirm, and released only once the acceptor has settled or [OVERTAKE_WINDOW_MS] has passed. Before
+     * the fix the acceptor settles in that window, on `PAIR_CONFIRM` alone; now `PAIR_CONFIRM` waits for the
+     * write. Pins, the six digits and the two-human gate are asserted unchanged either way.
+     */
+    @Test
+    fun `a confirm faster than the initiator's PAIR_REQUEST waits for it, so the acceptor still learns the name`() {
+        val reached = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val hold: (LifecycleProbe) -> Unit = {
+            if (it == LifecycleProbe.PAIR_REQUEST_WRITE) {
+                reached.countDown()
+                release.await(FsmSession.TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            }
+        }
+        twoPhones("9191919191919191", "9292929292929292", beforeDial = { a, b ->
+            a.manager.lifecycleProbe = hold
+            b.manager.lifecycleProbe = hold
+        }) { a, b, _ ->
+            val promptA = a.awaitPairingPrompt()
+            val promptB = b.awaitPairingPrompt()
+            assertEquals(promptA.sas6, promptB.sas6, "one exporter, one code")
+            assertTrue(reached.await(FsmSession.TIMEOUT_MS, TimeUnit.MILLISECONDS), "the initiator reached its PAIR_REQUEST write")
+
+            a.manager.confirmPairing(accepted = true)
+            b.manager.confirmPairing(accepted = true)
+            withTimeoutOrNull(OVERTAKE_WINDOW_MS) {
+                while (a.trustStore.all().isEmpty() && b.trustStore.all().isEmpty()) delay(POLL_MS)
+            }
+            release.countDown()
+
+            a.awaitStatus(SessionStatus.CONNECTED)
+            b.awaitStatus(SessionStatus.CONNECTED)
+            for (session in listOf(a, b)) {
+                assertEquals(listOf("PairingRequired", "PairingSucceeded", "Connected"), session.events.mapNotNull(::gateName))
+            }
+            assertEquals(
+                b.peer.identity.identity.identitySpkiSha256,
+                assertNotNull(a.trustStore.byPeerId(b.peer.peerId)).identitySpkiSha256,
+                "A pins B's real SPKI",
+            )
+            assertEquals(
+                a.peer.identity.identity.identitySpkiSha256,
+                assertNotNull(b.trustStore.byPeerId(a.peer.peerId)).identitySpkiSha256,
+                "B pins A's real SPKI",
+            )
+            val aStoredForB = assertNotNull(a.trustStore.byPeerId(b.peer.peerId)).displayName
+            val bStoredForA = assertNotNull(b.trustStore.byPeerId(a.peer.peerId)).displayName
+            assertTrue(
+                (bStoredForA == "A" && aStoredForB == b.peer.peerId.value) ||
+                    (aStoredForB == "B" && bStoredForA == a.peer.peerId.value),
+                "the acceptor settled before the initiator's PAIR_REQUEST: A stored '$aStoredForB', B stored '$bStoredForA'",
+            )
+        }
+    }
 
     // ---------------------------------------------------------------- refusal
 
@@ -423,18 +489,19 @@ class PairingSessionIntegrationTest {
     private fun twoPhones(
         aPeerId: String,
         bPeerId: String,
+        beforeDial: (FsmSession, FsmSession) -> Unit = { _, _ -> },
         body: suspend (FsmSession, FsmSession, () -> List<Int>) -> Unit,
     ) = runBlocking {
         val a = TestSessions.unpairedPeer(aPeerId, "A")
         val b = TestSessions.unpairedPeer(bPeerId, "B")
-        withPhones(a, b, body)
+        withPhones(a, b, beforeDial, body)
     }
 
     private fun twoPhones(
         aPeerId: String,
         bPeerId: String,
         body: suspend (FsmSession, FsmSession) -> Unit,
-    ) = twoPhones(aPeerId, bPeerId) { a, b, _ -> body(a, b) }
+    ) = twoPhones(aPeerId, bPeerId, body = { a, b, _ -> body(a, b) })
 
     /**
      * Stands both phones up, walks each one's FSM as far as `PAIRING` exactly as
@@ -443,6 +510,7 @@ class PairingSessionIntegrationTest {
     private suspend fun withPhones(
         a: TestPeer,
         b: TestPeer,
+        beforeDial: (FsmSession, FsmSession) -> Unit = { _, _ -> },
         body: suspend (FsmSession, FsmSession, () -> List<Int>) -> Unit,
     ) {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -453,6 +521,7 @@ class PairingSessionIntegrationTest {
             val sessionB = FsmSession(b, b.manager(scope, monotonicNowUs, channelB))
             sessionA.collectInto(scope)
             sessionB.collectInto(scope)
+            beforeDial(sessionA, sessionB)
 
             val portA = sessionA.manager.startListening(a.local)
             val portB = sessionB.manager.startListening(b.local)
@@ -474,5 +543,12 @@ class PairingSessionIntegrationTest {
         } finally {
             scope.cancel()
         }
+    }
+
+    private companion object {
+        const val POLL_MS = 10L
+
+        /** How long a `PAIR_CONFIRM` that does not wait is given to overtake; with the fix it waits it out. */
+        const val OVERTAKE_WINDOW_MS = 1_000L
     }
 }
