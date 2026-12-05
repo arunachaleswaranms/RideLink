@@ -201,7 +201,10 @@ in parallel, and both hold on the integrated tree. Android's `ControlKeepalive` 
 `PingLedger` correlation and its single `PING` in flight, and takes Amendment A3's whole-round-trip timeout
 from `PingWaiters`: the `PING` is issued and its waiter registered in one step under the ledger's lock
 (`PingWaiters.register`), then the write and the wait run under one timeout (`awaitRegistered`), so a `PONG`
-that arrives before the wait begins is not lost. A `PONG` whose write fails still retires its own connection
-on Android (STATUS §4 problem 123). On iOS it no longer does: answering a `PING` that arrives just before a
-peer's `BYE` and close fails, and retiring the connection there pre-empted the buffered `BYE`, so the iOS read
-loop now decides (STATUS §4 problem 171).*
+that arrives before the wait begins is not lost. A `PONG` whose write fails no longer retires its connection
+on either platform (STATUS §4 problem 171, narrowing problem 123): answering a `PING` that arrives just before a
+peer's `BYE` and close fails, and retiring the connection there pre-empted the buffered `BYE`, so a deliberate
+end became a reconnect. The failure is caught and counted (`pongWriteFailures`), the read loop decides with
+the reason it actually reads, and a connection whose writes fail while its reads stay silent is ended by this
+amendment's keepalive verdict, which a failed write cannot hold off (≤ 8 s). Found on iOS first; the Android
+half was reproduced deterministically and fixed in the integration acceptance review (5 December 2026).*

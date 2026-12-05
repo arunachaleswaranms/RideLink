@@ -7,12 +7,14 @@ section. Keep it in step with them — a contradiction between this file and tho
 **Branch state (4 December 2026).** The security remediation was developed on `security/remediation-3a-5b3`
 (from `4104e81`, tip `9c6a564`) while `main` moved on independently. It is now **integrated** onto `origin/main`
 `d8cc554` on the local branch `security/integration-main` (STATUS top entry). That branch is **not pushed and
-not merged into `main`**, and its integration has not been independently reviewed. `security/remediation-3a-5b3`
-is unchanged and keeps its original numbering.
+not merged into `main`**. Its integration was independently reviewed on 5 December 2026 (final integration
+acceptance, STATUS top entry), which added one corrective commit; it still awaits pull-request approval.
+`security/remediation-3a-5b3` is unchanged and keeps its original numbering.
 
 **Software verification** below means: the finding's regressions pass on the integrated tree, in the full
-suites run on this Mac on 3–4 December 2026 (STATUS top entry), with nothing removed, weakened or given a longer
-timeout. **Physical verification** means a run on a phone. **No finding has been verified on a physical
+suites run on this Mac on 3–5 December 2026 (STATUS top entry), with nothing removed or given a longer timeout. One
+assertion changed meaning on purpose: problem 123's Android retirement case now asserts the keepalive's bound
+rather than an immediate retirement (problem 171). **Physical verification** means a run on a phone. **No finding has been verified on a physical
 device**; the last column says what is pending and why.
 
 ### Reconciled identifiers
@@ -84,10 +86,10 @@ brackets.
 | 168 (151) | iOS 50-press PTT test synchronisation | Resolved — test defect, production unchanged |
 | 169 (152) | A pairing completion could settle — and authenticate — a successor lifetime's unconfirmed pairing | Fixed in software (ADR-031 A2) |
 | 170 (153) | SEC-013 | **OPEN** |
-| 171 (new) | Integration: on iOS a failed `PONG` write retired the connection as a link loss before the peer's buffered `BYE` was read | Fixed in software, iOS only (integration) |
-| 172 (new) | Integration verification: `PromotionShutdownRaceTest` (Android) intermittent under load — a test-collector race and a close-time TLS read | **OPEN** — test reliability |
+| 171 (new) | Integration: a failed `PONG` write retired the connection as a link loss before the peer's buffered `BYE` was read (iOS observed; Android reproduced deterministically) | Fixed in software: iOS in the integration, Android in its acceptance review (5 Dec 2026) |
+| 172 (new) | Integration verification: `PromotionShutdownRaceTest` (Android) intermittent under load — a test-collector race (and one unreproduced close-time TLS read on the security tip) | **Fixed (test only)**, integration acceptance review, 5 Dec 2026: an event barrier before the mark; the TLS read not reproduced |
 | 122 (main) | Android Keystore TLS signing (`DIGEST_NONE`): no Android build could complete a handshake | Fixed in software; physically confirmed 18 Oct 2026 on `main`'s build; on the integrated tree `KeystoreTlsIdentityTest` passes on the **emulator** only |
-| 123 (main) | A failed `PONG` write crashed the Android app | Fixed in software; physically verified 19 Oct 2026 on `main`'s build; iOS mirror narrowed by 171 |
+| 123 (main) | A failed `PONG` write crashed the Android app | Fixed in software; physically verified 19 Oct 2026 on `main`'s build; narrowed by 171 on both platforms (a failed `PONG` write is counted; the read loop or the keepalive ends the connection) |
 | 124 (main) | A pairing completed in `DISCOVERING` never reached `CONNECTED` (ADR-019 A2) | Fixed in software; merged with ADR-019 A3's rows in `vectors/session-gate/` (130 rows) |
 | 125 (main) | An inbound promotion left the reconnect ladder running | Fixed in software; integrated with SEC-002 as `connectionPromoted(refillBudget = false)` (ADR-012 A10 point 4) |
 | 126 (main) | No *Forget peer* control | Fixed in software; reconciled with SEC-007 (ADR-012 A10) |

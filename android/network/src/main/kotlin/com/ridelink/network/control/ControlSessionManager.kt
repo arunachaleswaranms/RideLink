@@ -407,6 +407,11 @@ class ControlSessionManager(
     var retiredConnectionFrames: Int = 0
         private set
 
+    /** `PONG`s whose write failed (STATUS §4 problem 171). A count, never a verdict: the read loop decides. */
+    @Volatile
+    var pongWriteFailures: Int = 0
+        private set
+
     @Volatile
     private var authenticationGeneration: Long = 0
 
@@ -1369,18 +1374,21 @@ class ControlSessionManager(
      * that function to detekt's cyclomatic-complexity ceiling and the answer to that is to extract,
      * not to raise the ceiling (`docs/STATUS.md` §4 problem 18's lesson, applied one function down).
      *
-     * A `PONG` that cannot be written retires its connection (STATUS §4 problem 123). This runs on
-     * the read loop, which is launched on the application scope with no exception handler, so a peer
-     * reset between reading the `PING` and writing its answer used to kill the process. Nor is the
-     * failure left for the next `readFrame` to notice: a write can fail while reads stall, so the
-     * connection whose write failed is ended here, through the one existing path.
+     * A `PONG` that cannot be written is caught and counted ([pongWriteFailures]); its connection is
+     * ended by the read loop that is answering it, not here (STATUS §4 problem 171, which narrows
+     * problem 123 on both platforms). This runs on the read loop, which is launched on the application
+     * scope with no exception handler, so a peer reset between reading the `PING` and writing its answer
+     * used to kill the process (problem 123); catching the failure is what fixed that, and it stays.
      *
-     * [endConnection] retires only the socket it is handed, and only while it is still the active
-     * one — so a stale write failure can never end a successor, and a second retirement of the same
-     * socket (the read loop's own, once the socket is closed) is a no-op that emits nothing. The
-     * `endedDeliberately` guard is the read loop's own: a shutdown or a `BYE` that has already ended
-     * the session must not be reported as a network loss. Only `IOException` is caught, so
-     * cancellation still propagates.
+     * What changed is the verdict. A peer that ends the session writes its `PING`s (clock burst or
+     * keepalive), then `BYE`, then closes without waiting (ADR-012 Amendments A6 and A8, ADR-031). Answering one
+     * of those `PING`s fails once the peer's close has reset the connection, while the `BYE` is still
+     * waiting to be read behind it — and because this handler runs *inside* the read loop, retiring the
+     * connection here as `NETWORK` pre-empted that `BYE`, so a deliberate end became a reconnect. Now the
+     * read loop's next read returns the `BYE`, or fails, and ends the connection with the reason it
+     * actually has. A connection whose writes fail while its reads stay silent is ended by the keepalive's
+     * PROTOCOL §1 verdict ([ControlKeepalive], ≤ 8 s), which a failed write cannot hold off. Only
+     * `IOException` is caught, so cancellation still propagates.
      */
     private suspend fun handlePing(
         socket: ControlSocket,
@@ -1393,10 +1401,10 @@ class ControlSessionManager(
         try {
             socket.writeFrame(ControlMessages.pong(localPeerId, sessionId, seqCounter.nextSeq(), monotonicNowUs(), t1, t2, t3))
         } catch (
-            // Acted on, not swallowed: the connection whose write failed is retired.
+            // Counted, never a verdict: the read loop decides (problem 171), the keepalive is the backstop.
             @Suppress("SwallowedException") failed: IOException,
         ) {
-            if (!endedDeliberately) endConnection(socket, LinkLossReason.NETWORK)
+            pongWriteFailures += 1
         }
     }
 

@@ -33,17 +33,18 @@ entry). Nothing was removed, weakened or given a longer timeout.
 | Test | Platform / layer | What it proves on the integrated tree |
 |---|---|---|
 | `NonCooperativeRevocationTests` (unchanged) | `RideLinkPlatform`, real TLS 1.3 | **STATUS 171.** A peer that writes its clock-burst `PING`s, `BYE` and then closes is seen to end deliberately even when this phone's `PONG` to one of those `PING`s fails: the failure is counted and the read loop reaches the `BYE`. Before the fix (integrated tree, CPU load): 1 failure in 10 runs, and one in a full suite; instrumented, only the failing run had a `PONG` write failure (POSIX 57). After: 40 of 40 loaded runs. Security tip `9c6a564`: 0 of 42 |
-| `NonCooperativeRevocationTest`, `PongWriteFailureTest` (unchanged) | `:network`, real TLS 1.3 | Android keeps problem 123's retirement of a failed `PONG` write; the revocation case passed 12 of 12 loaded runs on the integrated tree |
+| `PongWriteFailureTest` (one new case; the retirement case's bound changed), `NonCooperativeRevocationTest` (unchanged) | `:network`, real TLS 1.3 | **STATUS 171, Android.** *A PONG write failure does not pre-empt a BYE already behind it*: this side's write parks until the peer has written `PING` then `BYE`, then fails; the session must see `LinkLost(BYE)`, `ENDING` and no `RECONNECTING`. Red against the unmodified integrated tree (`LinkLost(NETWORK)`), green after. Problem 123's case now proves the failure is counted, not thrown, and that the keepalive still ends the connection once, as `NETWORK`, within PROTOCOL §1's bound; the stale-failure case is unchanged |
 | `KeepaliveLivenessTest[s]`, `PingLedgerVectorTest[s]`, `WriteStallLivenessTest`, `PingWaitersTest` (unchanged) | `:network` / `RideLinkPlatform` | The merged Android keepalive (ADR-007 A3's integration note): earned liveness and one `PING` in flight (A5) together with a timeout over the whole round trip (A3); the waiter is registered with the issue, so an early `PONG` is not lost |
-| `PromotionShutdownRaceTest[s]` (10 each, unchanged) | `:network` / `RideLinkPlatform`, real TLS 1.3 | ADR-031 A1's fence on main's synchronous `ReconnectController` (problem 125): the ladder starts inside the fence on both platforms, so the security line's iOS `start(admit:)` was not carried over. Android case (a) is intermittent under load — STATUS 172, a test-collector race, OPEN |
+| `PromotionShutdownRaceTest[s]` (10 each; Android gains an event barrier, STATUS 172) | `:network` / `RideLinkPlatform`, real TLS 1.3 | ADR-031 A1's fence on main's synchronous `ReconnectController` (problem 125): the ladder starts inside the fence on both platforms, so the security line's iOS `start(admit:)` was not carried over. Android case (a) was intermittent under load — STATUS 172, a test-collector race, fixed in the test by waiting for the collector to hold the `PairingRequired` emitted before the hold (30 of 30 unloaded, 30 of 30 loaded) |
 | `SessionGateVectorTest[s]` (130 rows) | `:network` / `RideLinkPlatform` | `vectors/session-gate/` carries both main's ADR-019 A2 `DISCOVERING` rows and the security line's ADR-019 A3 `UnsolicitedHandshakeRefused` rows; regenerated from the merged generator |
 | `BlockingWriteSemanticsTest` (main; records, never asserts) | `:network`, JVM | Its "close first" rows record that the stalled writer had not completed when the test's own blocking wait ended. That is a property of the test's wait: a throwaway probe (not committed) showed the integrated, abortive `close()` releasing a stalled writer within 10 ms on accepted and dialled sockets, with and without a prior cancel |
 
 **MANUAL REQUIRED (STATUS 171; iPhone — DEFERRED, HARDWARE NOT AVAILABLE).** With an iPhone and a second
 phone connected and the clock burst running, End Session on the other phone. Expect the iPhone to show the
 session ended by the peer and to start **no** reconnect ladder, in each of 10 attempts. The Android half of the
-same ordering (problem 123's retirement kept) is an observation, not a pass/fail: on the OnePlus against a
-second Android phone, record whether any of 10 peer End Sessions is reported as a link loss.
+same ordering is now the same pass/fail check (problem 171's Android fix): on the OnePlus against a second
+Android phone, in each of 10 peer End Sessions the OnePlus shows the session ended by the peer and starts no
+reconnect ladder.
 
 ### Consolidated physical order for the integrated build
 
@@ -57,7 +58,7 @@ its provenance record), run in this order, recording each in `docs/test-results/
    procedure (end the session, forget on both phones, re-pair with six digits); Phase 3C manual 3–4.
 3. **Admission and pairing policy**: Phase 3B manual steps; SEC-002…SEC-005's Android rows.
 4. **Termination and transmission**: Phase 4A manual 2, Phase 5B.1 manual, problem 164 manual 1, Phase 5B.3
-   manual 1–3, pairing-completion manual 1, and the STATUS 171 Android observation above.
+   manual 1–3, pairing-completion manual 1, and the STATUS 171 Android check above.
 5. **Metadata and media controls**: Phase 5B.2 items 1–9 (helmet rows when a helmet unit is available).
 6. **SEC-013**: its matrix, rows 1–4. Nothing is restricted until an ADR decides it.
 7. **iPhone rows** — SEC-006, Phase 4B, STATUS 171's iPhone check, SEC-013 row 5 and every pair row: DEFERRED —
@@ -382,7 +383,7 @@ whether its `close()` behaves as measured here, needs the phone.
 **MANUAL REQUIRED (no iPhone — DEFERRED, HARDWARE NOT AVAILABLE for the pair; the Android rows can run on
 the OnePlus against a second Android phone).** Record results in `docs/test-results/`.
 
-1. **Forget a phone that has stopped reading.** On B, a debug build that stops reading its control
+1. *(Superseded by ADR-012 A10 — see the integration section at the top.)* **Forget a phone that has stopped reading.** On B, a debug build that stops reading its control
    connection (or a phone frozen in the debugger) while connected. On A: Forget B. Expect A to leave
    Connected within about a second, "Phone forgotten.", and End Session afterwards to complete at once.
 2. **End Session with a stalled peer.** Same B; on A tap End: the session ends within about a second.

@@ -67,6 +67,15 @@ class PromotionShutdownRaceTest {
         fun mark(): Int = synchronized(list) { list.size }
 
         fun since(mark: Int): List<ControlEvent> = synchronized(list) { list.drop(mark) }
+
+        /**
+         * Waits until the collector has appended an event matching [predicate] — one production has already
+         * emitted — so a [mark] taken afterwards really is "after it" (STATUS §4 problem 172). The collector
+         * appends on `Dispatchers.IO`, so an event emitted before a probe hold can still be in flight to this
+         * list when the hold is reached; a mark taken then counts it as following End Session.
+         */
+        suspend fun awaitObserved(predicate: (ControlEvent) -> Boolean) =
+            withTimeout(BOUND_MS) { while (synchronized(list) { list.none(predicate) }) delay(1) }
     }
 
     private fun observe(
@@ -296,6 +305,9 @@ class PromotionShutdownRaceTest {
             val (peerSocket, outcome) = HostileHosts.helloAs(peer, port, PEER_HOST, monotonicNowUs)
             assertIs<HandshakeOutcome.Success>(outcome)
             hold.awaitReached()
+            // `beginPairing` emitted this before registration reached the hold, i.e. before End Session: wait for
+            // the collector to have it, so the mark below excludes it (STATUS §4 problem 172).
+            events.awaitObserved { it is ControlEvent.PairingRequired }
 
             val mark = events.mark()
             val ender = endSessionWhileHeld(sut)
